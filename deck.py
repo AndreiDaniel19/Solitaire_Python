@@ -13,7 +13,7 @@ class Deck:
         self.populate()
 
     def populate(self) -> None:
-        """Fill the deck with all 52 standard playing cards in canonical order."""
+        """Fill the deck with all 52 standard cards in canonical order."""
         self.cards = [
             Card(suit=suit, rank=rank, face_up=False)
             for suit in Suit

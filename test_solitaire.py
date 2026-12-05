@@ -1,16 +1,22 @@
-"""Unit tests and console check for Phase 1 (Card, Deck, Board, Rules)."""
+"""Unit tests and console check for Phases 1 and 2 of Solitaire."""
 
+import os
 import unittest
 
+import pygame
+
+from animation import AnimationManager
 from board import TABLEAU_COLUMNS, Board
 from card import Card, Color, Rank, Suit
 from deck import Deck
+from gui import SolitaireGUI
 from rules import (
     can_draw_from_stock,
     can_move_to_foundation,
     can_move_to_tableau,
     is_valid_tableau_sequence,
 )
+from theme import ThemeManager
 
 
 class TestCard(unittest.TestCase):
@@ -179,6 +185,81 @@ class TestRules(unittest.TestCase):
         # Waste Ace of Hearts can move to Hearts foundation (auto or explicit)
         self.assertTrue(board.can_move_waste_to_foundation())
         self.assertFalse(board.can_move_waste_to_foundation(Suit.SPADES))
+
+
+class TestPhase2GUI(unittest.TestCase):
+    """Verify ThemeManager, AnimationManager, and headless GUI hit-testing."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._prev_driver = os.environ.get("SDL_VIDEODRIVER")
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        pygame.quit()
+        if cls._prev_driver is None:
+            os.environ.pop("SDL_VIDEODRIVER", None)
+        else:
+            os.environ["SDL_VIDEODRIVER"] = cls._prev_driver
+
+    def test_theme_discovers_all_bundled_assets_and_cycles(self) -> None:
+        """ThemeManager finds 15 card backs, 15 tables, and cycles cleanly."""
+        theme = ThemeManager()
+        self.assertEqual(len(theme.card_backs), 15)
+        self.assertEqual(len(theme.backgrounds), 15)
+        self.assertGreaterEqual(len(theme.palettes), 2)
+
+        initial_palette = theme.palette.name
+        theme.next_palette()
+        self.assertNotEqual(theme.palette.name, initial_palette)
+
+    def test_animation_interpolates_and_completes(self) -> None:
+        """CardAnimation eases between endpoints and fires completion hook."""
+        manager = AnimationManager()
+        card = Card(Suit.SPADES, Rank.ACE, face_up=True)
+        completed: list[bool] = []
+
+        manager.schedule(
+            card=card,
+            start_pos=(0, 0),
+            end_pos=(100, 200),
+            duration=0.2,
+            on_complete=lambda: completed.append(True),
+        )
+        self.assertTrue(manager.is_animating)
+        self.assertIn(id(card), manager.in_flight_card_ids())
+
+        manager.update(0.1)
+        mid_x, mid_y = manager.animations[0].current_pos
+        self.assertTrue(0 < mid_x < 100)
+        self.assertTrue(0 < mid_y < 200)
+
+        manager.update(0.2)
+        self.assertFalse(manager.is_animating)
+        self.assertEqual(completed, [True])
+
+    def test_gui_hit_testing_and_legal_target_highlights(self) -> None:
+        """GUI selects face-up cards, rejects face-down, and finds targets."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=42)
+        gui.animations.update(2.0)
+
+        # In seed=42, C0 has [2♠] and C2 top card is [3♥] (legal destination)
+        c0_pos = gui.tableau_positions(0)[0]
+        sel = gui.hit_test((c0_pos[0] + 10, c0_pos[1] + 10))
+        self.assertIsNotNone(sel)
+        assert sel is not None
+        self.assertEqual(sel.zone, "tableau")
+        targets = gui.get_legal_target_rects(sel)
+        self.assertEqual(len(targets), 1)
+
+        # Face-down card at top of C6 (index 0) must not be selectable
+        hx, hy = gui.tableau_positions(6)[0]
+        hidden_sel = gui.hit_test((hx + 10, hy + 5))
+        self.assertIsNone(hidden_sel)
+
+        gui.draw()
 
 
 if __name__ == "__main__":
