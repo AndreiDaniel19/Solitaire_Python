@@ -186,16 +186,20 @@ class CardRenderer:
         card: Card,
         ink: tuple[int, int, int],
     ) -> pygame.Surface:
-        """Render the compact rank + suit corner index."""
+        """Render a compact horizontal rank + suit header index."""
         rank_surf = self._rank_font.render(card.rank.label, True, ink)
         suit_surf = self._corner_suit_font.render(card.suit.symbol, True, ink)
-        width = max(rank_surf.get_width(), suit_surf.get_width())
-        height = rank_surf.get_height() + suit_surf.get_height() - 4
+        gap = 3
+        width = rank_surf.get_width() + gap + suit_surf.get_width()
+        height = max(rank_surf.get_height(), suit_surf.get_height())
         badge = pygame.Surface((width, height), pygame.SRCALPHA)
-        badge.blit(rank_surf, ((width - rank_surf.get_width()) // 2, 0))
+        badge.blit(rank_surf, (0, (height - rank_surf.get_height()) // 2))
         badge.blit(
             suit_surf,
-            ((width - suit_surf.get_width()) // 2, rank_surf.get_height() - 5),
+            (
+                rank_surf.get_width() + gap,
+                (height - suit_surf.get_height()) // 2 + 1,
+            ),
         )
         return badge
 

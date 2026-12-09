@@ -18,7 +18,10 @@ from theme import (
     FACE_DOWN_OFFSET,
     FACE_UP_OFFSET,
     FPS,
-    LEFT_MARGIN,
+    GRID_WIDTH,
+    MIN_FACE_DOWN_OFFSET,
+    MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
     TABLEAU_TOP,
     TOP_MARGIN,
     WINDOW_HEIGHT,
@@ -48,7 +51,12 @@ class SolitaireGUI:
     def __init__(self, board: Board | None = None) -> None:
         pygame.init()
         pygame.display.set_caption("Solitaire")
-        self.screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+        self.win_width: int = WINDOW_WIDTH
+        self.win_height: int = WINDOW_HEIGHT
+        self.screen = pygame.display.set_mode(
+            (self.win_width, self.win_height),
+            pygame.RESIZABLE,
+        )
         self.clock = pygame.time.Clock()
 
         self.board = board if board is not None else Board()
@@ -69,10 +77,10 @@ class SolitaireGUI:
         self.mouse_pos: tuple[int, int] = (0, 0)
         self.game_result: str | None = None
 
-    @staticmethod
-    def col_x(col_index: int) -> int:
+    def col_x(self, col_index: int) -> int:
         """Return the screen x-coordinate for grid column col_index (0..6)."""
-        return LEFT_MARGIN + col_index * (CARD_WIDTH + COL_GAP)
+        left_margin = max(24, (self.win_width - GRID_WIDTH) // 2)
+        return left_margin + col_index * (CARD_WIDTH + COL_GAP)
 
     @property
     def stock_pos(self) -> tuple[int, int]:
@@ -96,18 +104,29 @@ class SolitaireGUI:
             return []
 
         x = self.col_x(col_index)
-        raw_offsets = [
-            FACE_UP_OFFSET if card.face_up else FACE_DOWN_OFFSET
-            for card in column[:-1]
-        ]
-        total_span = sum(raw_offsets)
-        max_span = WINDOW_HEIGHT - TABLEAU_TOP - CARD_HEIGHT - 38
-        scale = min(1.0, max_span / total_span) if total_span > 0 else 1.0
+        upper = column[:-1]
+        down_count = sum(1 for card in upper if not card.face_up)
+        up_count = len(upper) - down_count
+
+        max_span = max(80, self.win_height - TABLEAU_TOP - CARD_HEIGHT - 48)
+        down_step = float(FACE_DOWN_OFFSET)
+        up_step = float(FACE_UP_OFFSET)
+
+        needed = down_count * down_step + up_count * up_step
+        if needed > max_span and down_count > 0:
+            target_down = (max_span - up_count * up_step) / down_count
+            down_step = max(float(MIN_FACE_DOWN_OFFSET), target_down)
+            needed = down_count * down_step + up_count * up_step
+
+        if needed > max_span and needed > 0:
+            scale = max_span / needed
+            down_step *= scale
+            up_step *= scale
 
         positions: list[tuple[int, int]] = [(x, TABLEAU_TOP)]
         current_y = float(TABLEAU_TOP)
-        for step in raw_offsets:
-            current_y += step * scale
+        for card in upper:
+            current_y += up_step if card.face_up else down_step
             positions.append((x, int(round(current_y))))
         return positions
 
@@ -214,6 +233,16 @@ class SolitaireGUI:
         """Process a Pygame event. Return False if window should quit."""
         if event.type == pygame.QUIT:
             return False
+
+        if event.type == pygame.VIDEORESIZE:
+            self.win_width = max(MIN_WINDOW_WIDTH, event.w)
+            self.win_height = max(MIN_WINDOW_HEIGHT, event.h)
+            self.screen = pygame.display.set_mode(
+                (self.win_width, self.win_height),
+                pygame.RESIZABLE,
+            )
+            self.renderer.invalidate_background()
+            return True
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
@@ -565,7 +594,9 @@ class SolitaireGUI:
 
     def _draw_end_overlay(self) -> None:
         """Draw a centered victory or no-more-moves modal banner."""
-        veil = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.SRCALPHA)
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
+        )
         veil.fill((0, 0, 0, 140))
         self.screen.blit(veil, (0, 0))
 
@@ -579,7 +610,7 @@ class SolitaireGUI:
         )
 
         box = pygame.Rect(0, 0, 460, 154)
-        box.center = (WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2)
+        box.center = (self.win_width // 2, self.win_height // 2)
         pygame.draw.rect(
             self.screen, (22, 25, 32), box, border_radius=CARD_RADIUS + 4
         )
@@ -610,9 +641,9 @@ class SolitaireGUI:
     def _draw_hud(self) -> None:
         """Draw a subtle translucent status/shortcut bar along the bottom."""
         bar_h = 28
-        bar = pygame.Surface((WINDOW_WIDTH, bar_h), pygame.SRCALPHA)
+        bar = pygame.Surface((self.win_width, bar_h), pygame.SRCALPHA)
         bar.fill((0, 0, 0, 125))
-        self.screen.blit(bar, (0, WINDOW_HEIGHT - bar_h))
+        self.screen.blit(bar, (0, self.win_height - bar_h))
 
         info = (
             f"[N] New Deal    "
@@ -622,13 +653,9 @@ class SolitaireGUI:
         )
         if self._hud_font is not None:
             label = self._hud_font.render(info, True, (230, 232, 236))
-            self.screen.blit(
-                label,
-                (
-                    (WINDOW_WIDTH - label.get_width()) // 2,
-                    WINDOW_HEIGHT - bar_h + (bar_h - label.get_height()) // 2,
-                ),
-            )
+            lx = (self.win_width - label.get_width()) // 2
+            ly = self.win_height - bar_h + (bar_h - label.get_height()) // 2
+            self.screen.blit(label, (lx, ly))
 
     def run(self, seed: int | None = None) -> None:
         """Start the main 60 FPS game loop."""
