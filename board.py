@@ -315,7 +315,121 @@ class Board:
                 if can_move_to_tableau([probe], self.tableau[col]):
                     return True
 
+        # 4. Pulling card(s) from foundation to tableau unlocks progress
+        return self._has_foundation_unlock()
+
+    def _pulled_card_unlocks_progress(
+        self,
+        pulled_card: Card,
+        dst_col: int,
+        heights: dict[Suit, int],
+        pulled_on_col: list[int],
+        total_pulled: int,
+    ) -> bool:
+        """Check if pulled_card placed onto dst_col unlocks real progress."""
+        target = [pulled_card]
+        for card in self.stock + self.waste:
+            probe = Card(card.suit, card.rank, face_up=True)
+            if can_move_to_tableau([probe], target):
+                return True
+
+        dst_had_cards = bool(self.tableau[dst_col])
+        for src in range(TABLEAU_COLUMNS):
+            if src == dst_col or pulled_on_col[src] > 0:
+                continue
+            column = self.tableau[src]
+            if not column:
+                continue
+            first_up = next(
+                (i for i, card in enumerate(column) if card.face_up),
+                len(column),
+            )
+            for idx in range(first_up, len(column)):
+                if not can_move_to_tableau(column[idx:], target):
+                    continue
+                if idx == first_up:
+                    if first_up > 0 or dst_had_cards:
+                        return True
+                else:
+                    temp_heights = dict(heights)
+                    gained = 0
+                    pos = idx - 1
+                    while pos >= first_up:
+                        cand = column[pos]
+                        if int(cand.rank) != temp_heights[cand.suit] + 1:
+                            break
+                        temp_heights[cand.suit] += 1
+                        gained += 1
+                        pos -= 1
+                    if gained > total_pulled:
+                        return True
+                    if pos < first_up and (first_up > 0 or dst_had_cards):
+                        return True
+
         return False
+
+    def _has_foundation_unlock(self) -> bool:
+        """Check if pulling foundation card(s) down unlocks a valid move."""
+        heights: dict[Suit, int] = {
+            suit: len(pile) for suit, pile in self.foundations.items()
+        }
+        if all(height < int(Rank.TWO) for height in heights.values()):
+            return False
+
+        tops: list[Card | None] = [
+            col[-1] if col else None for col in self.tableau
+        ]
+        pulled_on_col = [0] * TABLEAU_COLUMNS
+        visited: set[
+            tuple[
+                tuple[int, ...],
+                tuple[tuple[Suit, Rank] | None, ...],
+            ]
+        ] = set()
+
+        def search(total_pulled: int) -> bool:
+            if total_pulled >= 4:
+                return False
+            state_key = (
+                tuple(heights[suit] for suit in Suit),
+                tuple(
+                    (card.suit, card.rank) if card is not None else None
+                    for card in tops
+                ),
+            )
+            if state_key in visited:
+                return False
+            visited.add(state_key)
+
+            for suit in Suit:
+                height = heights[suit]
+                if height < int(Rank.TWO):
+                    continue
+                pulled = Card(suit, Rank(height), face_up=True)
+                for dst in range(TABLEAU_COLUMNS):
+                    top_card = tops[dst]
+                    target = [top_card] if top_card is not None else []
+                    if not can_move_to_tableau([pulled], target):
+                        continue
+
+                    heights[suit] -= 1
+                    tops[dst] = pulled
+                    pulled_on_col[dst] += 1
+                    new_total = total_pulled + 1
+
+                    unlocked = self._pulled_card_unlocks_progress(
+                        pulled, dst, heights, pulled_on_col, new_total
+                    ) or search(new_total)
+
+                    pulled_on_col[dst] -= 1
+                    tops[dst] = top_card
+                    heights[suit] += 1
+
+                    if unlocked:
+                        return True
+            return False
+
+        return search(0)
 
     def is_lost(self) -> bool:
         """Return True when the board is active, not won, and deadlocked."""

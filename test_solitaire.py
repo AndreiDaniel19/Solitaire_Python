@@ -305,6 +305,55 @@ class TestPhase2GUI(unittest.TestCase):
         self.assertTrue(gui.board.tableau[1][0].face_up)
         self.assertEqual(gui.board.tableau[5][-1].rank, Rank.NINE)
 
+    def test_gui_defers_loss_banner_until_stock_cycled(self) -> None:
+        """Loss overlay waits until all stock cards have been turned over."""
+        board = Board()
+        board.tableau[0] = [
+            Card(Suit.HEARTS, Rank.SEVEN, face_up=True),
+            Card(Suit.SPADES, Rank.SIX, face_up=True),
+        ]
+        board.tableau[1] = [Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)]
+        board.stock = [
+            Card(Suit.CLUBS, Rank.TEN, face_up=False),
+            Card(Suit.SPADES, Rank.JACK, face_up=False),
+        ]
+        self.assertTrue(board.is_lost())
+
+        gui = SolitaireGUI(board=board)
+        sx, sy = gui.stock_pos
+        stock_pt = (sx + 20, sy + 20)
+
+        # Even though board.is_lost() is True, player hasn't checked stock yet
+        self.assertIsNone(gui.game_result)
+
+        # Draw card 1 and card 2 from stock: still no premature loss banner
+        for _ in range(2):
+            gui.handle_event(
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": stock_pt}
+                )
+            )
+            gui.handle_event(
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONUP, {"button": 1, "pos": stock_pt}
+                )
+            )
+            gui.animations.update(1.0)
+            self.assertIsNone(gui.game_result)
+
+        # Clicking the now-empty stock slot triggers the loss banner
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": stock_pt}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": stock_pt}
+            )
+        )
+        self.assertEqual(gui.game_result, "loss")
+
 
 class TestPhase3MovesAndEndgame(unittest.TestCase):
     """Verify move execution, circular auto-move, and win/loss detection."""
@@ -395,6 +444,49 @@ class TestPhase3MovesAndEndgame(unittest.TestCase):
         # Adding a playable Ace to stock makes the board NOT lost
         board.stock = [Card(Suit.CLUBS, Rank.ACE, face_up=False)]
         self.assertFalse(board.is_lost())
+
+    def test_foundation_to_tableau_unlock_and_loop_rejection(self) -> None:
+        """Foundation pull counts only when it unlocks real progress."""
+        board = Board()
+        board.foundations[Suit.SPADES] = [
+            Card(Suit.SPADES, rank, face_up=True)
+            for rank in (
+                Rank.ACE,
+                Rank.TWO,
+                Rank.THREE,
+                Rank.FOUR,
+                Rank.FIVE,
+            )
+        ]
+        board.tableau[0] = [
+            Card(Suit.CLUBS, Rank.KING, face_up=False),
+            Card(Suit.DIAMONDS, Rank.FOUR, face_up=True),
+        ]
+        board.tableau[1] = [
+            Card(Suit.CLUBS, Rank.TEN, face_up=False),
+            Card(Suit.HEARTS, Rank.SIX, face_up=True),
+        ]
+
+        # Pulling 5♠ onto 6♥ allows 4♦ to move and reveal hidden K♣
+        self.assertFalse(board.is_lost())
+
+        # Without 4♦ (nothing can use 5♠), bouncing 5♠ <-> 6♥ is NOT progress
+        board.tableau[0] = []
+        self.assertTrue(board.is_lost())
+
+        # Equal-rank foundation swap (5♠ down, 4♦ over, 5♣ up) without hidden
+        # card or net foundation gain is rejected as a deadlocked cycle
+        board.foundations[Suit.CLUBS] = [
+            Card(Suit.CLUBS, rank, face_up=True)
+            for rank in (Rank.ACE, Rank.TWO, Rank.THREE, Rank.FOUR)
+        ]
+        board.tableau[0] = [
+            Card(Suit.DIAMONDS, Rank.SIX, face_up=True),
+            Card(Suit.CLUBS, Rank.FIVE, face_up=True),
+            Card(Suit.DIAMONDS, Rank.FOUR, face_up=True),
+        ]
+        board.tableau[1] = [Card(Suit.HEARTS, Rank.SIX, face_up=True)]
+        self.assertTrue(board.is_lost())
 
 
 if __name__ == "__main__":

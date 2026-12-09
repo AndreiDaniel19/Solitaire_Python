@@ -76,6 +76,9 @@ class SolitaireGUI:
         self.drag_offset: tuple[int, int] = (0, 0)
         self.mouse_pos: tuple[int, int] = (0, 0)
         self.game_result: str | None = None
+        self._unseen_stock_cards: int = 0
+        self._stock_exhausted: bool = False
+        self._reset_stock_cycle()
 
     def col_x(self, col_index: int) -> int:
         """Return the screen x-coordinate for grid column col_index (0..6)."""
@@ -139,6 +142,7 @@ class SolitaireGUI:
         self.dragging = False
         self.game_result = None
         self.board.deal_new_game(seed=seed)
+        self._reset_stock_cycle()
         self._refresh_game_result()
 
         origin = self.stock_pos
@@ -156,11 +160,20 @@ class SolitaireGUI:
                 )
                 order += 1
 
+    def _reset_stock_cycle(self) -> None:
+        """Reset unseen stock/waste count after a productive board move."""
+        self._unseen_stock_cards = len(self.board.stock) + max(
+            0, len(self.board.waste) - 1
+        )
+        self._stock_exhausted = False
+
     def _refresh_game_result(self) -> None:
         """Update win/loss status after board state changes."""
         if self.board.is_won():
             self.game_result = "win"
-        elif self.board.is_lost():
+        elif self.board.is_lost() and (
+            not self.board.can_draw_stock() or self._stock_exhausted
+        ):
             self.game_result = "loss"
         else:
             self.game_result = None
@@ -319,10 +332,15 @@ class SolitaireGUI:
             if self.board.stock:
                 start = self.stock_pos
                 drawn = self.board.draw_from_stock()
+                self._unseen_stock_cards = max(
+                    0, self._unseen_stock_cards - len(drawn)
+                )
                 for card in drawn:
                     self.animations.schedule(
                         card, start, self.waste_pos, duration=0.18
                     )
+            elif self._unseen_stock_cards == 0 and self.board.is_lost():
+                self._stock_exhausted = True
             else:
                 start = self.waste_pos
                 self.board.draw_from_stock()
@@ -344,10 +362,12 @@ class SolitaireGUI:
             start = sel.origin_positions[0]
             if kind == "foundation" and isinstance(dest, Suit):
                 if self.board.move_waste_to_foundation(dest):
+                    self._reset_stock_cycle()
                     end = self.foundation_pos(dest)
                     self.animations.schedule(card, start, end, duration=0.20)
             elif kind == "tableau" and isinstance(dest, int):
                 if self.board.move_waste_to_tableau(dest):
+                    self._reset_stock_cycle()
                     end = self.tableau_positions(dest)[-1]
                     self.animations.schedule(card, start, end, duration=0.20)
 
@@ -360,6 +380,7 @@ class SolitaireGUI:
             kind, dest = target
             if kind == "foundation" and isinstance(dest, Suit):
                 if self.board.move_tableau_to_foundation(sel.col_index, dest):
+                    self._reset_stock_cycle()
                     end = self.foundation_pos(dest)
                     self.animations.schedule(
                         sel.cards[0],
@@ -369,9 +390,14 @@ class SolitaireGUI:
                     )
             elif kind == "tableau" and isinstance(dest, int):
                 count = len(sel.cards)
+                reveals_or_frees = self._tableau_move_is_productive(
+                    sel.col_index, sel.card_index, dest
+                )
                 if self.board.move_tableau_to_tableau(
                     sel.col_index, sel.card_index, dest
                 ):
+                    if reveals_or_frees:
+                        self._reset_stock_cycle()
                     ends = self.tableau_positions(dest)[-count:]
                     for card, start, end in zip(
                         sel.cards, sel.origin_positions, ends
@@ -386,6 +412,8 @@ class SolitaireGUI:
                 return
             _, dst_col = target
             if self.board.move_foundation_to_tableau(sel.suit, dst_col):
+                if not self.board.is_lost():
+                    self._reset_stock_cycle()
                 end = self.tableau_positions(dst_col)[-1]
                 self.animations.schedule(
                     sel.cards[0], sel.origin_positions[0], end, duration=0.20
@@ -441,6 +469,18 @@ class SolitaireGUI:
                 return True
         return False
 
+    def _tableau_move_is_productive(
+        self,
+        src_col: int,
+        card_idx: int,
+        dst_col: int,
+    ) -> bool:
+        """Check if a tableau move will reveal a card or free a column."""
+        src_column = self.board.tableau[src_col]
+        if card_idx > 0:
+            return not src_column[card_idx - 1].face_up
+        return bool(self.board.tableau[dst_col])
+
     def _execute_drop(
         self,
         sel: Selection,
@@ -460,6 +500,7 @@ class SolitaireGUI:
                         sel.col_index, dest
                     )
             if moved:
+                self._reset_stock_cycle()
                 end = self.foundation_pos(dest)
                 self.animations.schedule(
                     sel.cards[0], starts[0], end, duration=0.12
@@ -470,16 +511,25 @@ class SolitaireGUI:
         if kind == "tableau" and isinstance(dest, int):
             count = len(sel.cards)
             moved = False
+            should_reset_cycle = False
             if sel.zone == "waste":
                 moved = self.board.move_waste_to_tableau(dest)
+                should_reset_cycle = moved
             elif sel.zone == "tableau":
+                productive = self._tableau_move_is_productive(
+                    sel.col_index, sel.card_index, dest
+                )
                 moved = self.board.move_tableau_to_tableau(
                     sel.col_index, sel.card_index, dest
                 )
+                should_reset_cycle = moved and productive
             elif sel.zone == "foundation" and sel.suit is not None:
                 moved = self.board.move_foundation_to_tableau(sel.suit, dest)
+                should_reset_cycle = moved and not self.board.is_lost()
 
             if moved:
+                if should_reset_cycle:
+                    self._reset_stock_cycle()
                 ends = self.tableau_positions(dest)[-count:]
                 for card, start, end in zip(sel.cards, starts, ends):
                     self.animations.schedule(card, start, end, duration=0.12)
