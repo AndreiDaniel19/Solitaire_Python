@@ -18,7 +18,7 @@ TOP_MARGIN = 58
 TABLEAU_TOP = 230
 
 FACE_DOWN_OFFSET = 18
-FACE_UP_OFFSET = 28
+FACE_UP_OFFSET = 36
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 CARD_BACKS_DIR = ASSETS_DIR / "card_backs"

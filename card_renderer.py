@@ -165,13 +165,13 @@ class CardRenderer:
 
         # Build top-left corner badge (rank + small suit) and mirror it 180 deg
         badge = self._build_corner_badge(card, ink)
-        surf.blit(badge, (8, 6))
+        surf.blit(badge, (7, 4))
         flipped_badge = pygame.transform.rotate(badge, 180)
         surf.blit(
             flipped_badge,
             (
-                CARD_WIDTH - flipped_badge.get_width() - 8,
-                CARD_HEIGHT - flipped_badge.get_height() - 6,
+                CARD_WIDTH - flipped_badge.get_width() - 7,
+                CARD_HEIGHT - flipped_badge.get_height() - 4,
             ),
         )
 

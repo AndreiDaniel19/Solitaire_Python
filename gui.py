@@ -1,6 +1,7 @@
-"""Interactive Pygame board view for rendering, highlights, and drag."""
+"""Interactive Pygame board view with click auto-move and drag-and-drop."""
 
 from dataclasses import dataclass
+import math
 
 import pygame
 
@@ -11,6 +12,7 @@ from card_renderer import CardRenderer
 from rules import is_valid_tableau_sequence
 from theme import (
     CARD_HEIGHT,
+    CARD_RADIUS,
     CARD_WIDTH,
     COL_GAP,
     FACE_DOWN_OFFSET,
@@ -24,10 +26,12 @@ from theme import (
     ThemeManager,
 )
 
+DRAG_THRESHOLD = 6
+
 
 @dataclass
 class Selection:
-    """Represents a hovered, selected, or dragged card/stack on the board."""
+    """Represents a hovered, clicked, or dragged card/stack on the board."""
 
     zone: str
     cards: list[Card]
@@ -39,7 +43,7 @@ class Selection:
 
 
 class SolitaireGUI:
-    """Main Pygame window rendering piles, highlights, and card animations."""
+    """Main Pygame window handling rendering, moves, and end-of-game UI."""
 
     def __init__(self, board: Board | None = None) -> None:
         pygame.init()
@@ -51,13 +55,19 @@ class SolitaireGUI:
         self.theme = ThemeManager()
         self.renderer = CardRenderer(self.theme)
         self.animations = AnimationManager()
+
         self._hud_font = pygame.font.SysFont("segoeui", 14)
+        self._banner_title_font = pygame.font.SysFont("georgia", 30, bold=True)
+        self._banner_sub_font = pygame.font.SysFont("segoeui", 16)
 
         self.hovered: Selection | None = None
         self.selected: Selection | None = None
+        self._pointer_down: bool = False
         self.dragging: bool = False
+        self.mouse_down_pos: tuple[int, int] = (0, 0)
         self.drag_offset: tuple[int, int] = (0, 0)
         self.mouse_pos: tuple[int, int] = (0, 0)
+        self.game_result: str | None = None
 
     @staticmethod
     def col_x(col_index: int) -> int:
@@ -106,8 +116,11 @@ class SolitaireGUI:
         self.animations.clear()
         self.selected = None
         self.hovered = None
+        self._pointer_down = False
         self.dragging = False
+        self.game_result = None
         self.board.deal_new_game(seed=seed)
+        self._refresh_game_result()
 
         origin = self.stock_pos
         order = 0
@@ -124,22 +137,29 @@ class SolitaireGUI:
                 )
                 order += 1
 
+    def _refresh_game_result(self) -> None:
+        """Update win/loss status after board state changes."""
+        if self.board.is_won():
+            self.game_result = "win"
+        elif self.board.is_lost():
+            self.game_result = "loss"
+        else:
+            self.game_result = None
+
     def hit_test(self, pos: tuple[int, int]) -> Selection | None:
-        """Identify the topmost selectable card or sub-stack at pos."""
-        # 1. Check tableau columns from topmost card down to base
+        """Identify the topmost selectable card, stack, or stock at pos."""
         for col_idx in range(TABLEAU_COLUMNS):
             column = self.board.tableau[col_idx]
             positions = self.tableau_positions(col_idx)
             for card_idx in range(len(column) - 1, -1, -1):
                 cx, cy = positions[card_idx]
-                is_last = card_idx == len(column) - 1
-                if is_last:
+                if card_idx == len(column) - 1:
                     hit_h = CARD_HEIGHT
                 else:
                     hit_h = positions[card_idx + 1][1] - cy
                 card_rect = pygame.Rect(cx, cy, CARD_WIDTH, hit_h)
                 if card_rect.collidepoint(pos):
-                    sub_stack = column[card_idx:]
+                    sub_stack = list(column[card_idx:])
                     if not is_valid_tableau_sequence(sub_stack):
                         return None
                     last_y = positions[-1][1]
@@ -155,7 +175,6 @@ class SolitaireGUI:
                         card_index=card_idx,
                     )
 
-        # 2. Check waste top card
         wx, wy = self.waste_pos
         waste_rect = pygame.Rect(wx, wy, CARD_WIDTH, CARD_HEIGHT)
         if self.board.waste and waste_rect.collidepoint(pos):
@@ -166,7 +185,6 @@ class SolitaireGUI:
                 origin_positions=[(wx, wy)],
             )
 
-        # 3. Check foundations
         for suit in Suit:
             fx, fy = self.foundation_pos(suit)
             f_rect = pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
@@ -180,7 +198,6 @@ class SolitaireGUI:
                     suit=suit,
                 )
 
-        # 4. Check stock pile
         sx, sy = self.stock_pos
         stock_rect = pygame.Rect(sx, sy, CARD_WIDTH, CARD_HEIGHT)
         if self.board.can_draw_stock() and stock_rect.collidepoint(pos):
@@ -192,57 +209,6 @@ class SolitaireGUI:
             )
 
         return None
-
-    def get_legal_target_rects(self, sel: Selection) -> list[pygame.Rect]:
-        """Return screen rectangles for all legal destinations of sel."""
-        targets: list[pygame.Rect] = []
-        if sel.zone == "stock":
-            return targets
-
-        if sel.zone == "waste":
-            for suit in Suit:
-                if self.board.can_move_waste_to_foundation(suit):
-                    fx, fy = self.foundation_pos(suit)
-                    targets.append(
-                        pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
-                    )
-            for col in range(TABLEAU_COLUMNS):
-                if self.board.can_move_waste_to_tableau(col):
-                    targets.append(self._tableau_target_rect(col))
-
-        elif sel.zone == "tableau":
-            col_len = len(self.board.tableau[sel.col_index])
-            if sel.card_index == col_len - 1:
-                for suit in Suit:
-                    if self.board.can_move_tableau_to_foundation(
-                        sel.col_index, suit
-                    ):
-                        fx, fy = self.foundation_pos(suit)
-                        targets.append(
-                            pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
-                        )
-            for col in range(TABLEAU_COLUMNS):
-                if self.board.can_move_tableau_to_tableau(
-                    sel.col_index, sel.card_index, col
-                ):
-                    targets.append(self._tableau_target_rect(col))
-
-        elif sel.zone == "foundation" and sel.suit is not None:
-            for col in range(TABLEAU_COLUMNS):
-                if self.board.can_move_foundation_to_tableau(sel.suit, col):
-                    targets.append(self._tableau_target_rect(col))
-
-        return targets
-
-    def _tableau_target_rect(self, col_index: int) -> pygame.Rect:
-        """Return highlight rectangle for the drop spot on col_index."""
-        positions = self.tableau_positions(col_index)
-        if not positions:
-            return pygame.Rect(
-                self.col_x(col_index), TABLEAU_TOP, CARD_WIDTH, CARD_HEIGHT
-            )
-        tx, ty = positions[-1]
-        return pygame.Rect(tx, ty, CARD_WIDTH, CARD_HEIGHT)
 
     def handle_event(self, event: pygame.event.Event) -> bool:
         """Process a Pygame event. Return False if window should quit."""
@@ -263,10 +229,24 @@ class SolitaireGUI:
             elif event.key == pygame.K_g:
                 self.theme.next_background()
                 self.renderer.invalidate_background()
+            return True
 
-        elif event.type == pygame.MOUSEMOTION:
+        if self.game_result is not None:
+            self.hovered = None
+            return True
+
+        if event.type == pygame.MOUSEMOTION:
             self.mouse_pos = event.pos
-            if not self.dragging and not self.animations.is_animating:
+            if (
+                self._pointer_down
+                and self.selected is not None
+                and self.selected.cards
+            ):
+                dx = event.pos[0] - self.mouse_down_pos[0]
+                dy = event.pos[1] - self.mouse_down_pos[1]
+                if math.hypot(dx, dy) > DRAG_THRESHOLD:
+                    self.dragging = True
+            elif not self.animations.is_animating:
                 self.hovered = self.hit_test(event.pos)
 
         elif (
@@ -275,39 +255,225 @@ class SolitaireGUI:
             and not self.animations.is_animating
         ):
             self.mouse_pos = event.pos
+            self.mouse_down_pos = event.pos
+            self._pointer_down = True
+            self.dragging = False
             hit = self.hit_test(event.pos)
             self.selected = hit
             if hit is not None and hit.cards:
-                self.dragging = True
                 ox, oy = hit.origin_positions[0]
                 self.drag_offset = (event.pos[0] - ox, event.pos[1] - oy)
 
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            if self.dragging and self.selected is not None:
-                self._animate_snap_back(self.selected)
+            self.mouse_pos = event.pos
+            if self._pointer_down and self.selected is not None:
+                if self.dragging:
+                    if not self._try_drop_selection(self.selected):
+                        self._animate_snap_back(self.selected)
+                else:
+                    self._handle_click_selection(self.selected)
+
+            self._pointer_down = False
             self.dragging = False
+            self.selected = None
+            self._refresh_game_result()
+            if self.game_result is None:
+                self.hovered = self.hit_test(event.pos)
+            else:
+                self.hovered = None
 
         return True
 
-    def _animate_snap_back(self, sel: Selection) -> None:
-        """Glide dragged cards smoothly back to their pile positions."""
+    def _handle_click_selection(self, sel: Selection) -> None:
+        """Execute click action: stock draw/recycle or card auto-move."""
+        if sel.zone == "stock":
+            if self.board.stock:
+                start = self.stock_pos
+                drawn = self.board.draw_from_stock()
+                for card in drawn:
+                    self.animations.schedule(
+                        card, start, self.waste_pos, duration=0.18
+                    )
+            else:
+                start = self.waste_pos
+                self.board.draw_from_stock()
+                if self.board.stock:
+                    self.animations.schedule(
+                        self.board.stock[-1],
+                        start,
+                        self.stock_pos,
+                        duration=0.18,
+                    )
+            return
+
+        if sel.zone == "waste":
+            target = self.board.find_auto_move_for_waste()
+            if target is None:
+                return
+            kind, dest = target
+            card = sel.cards[0]
+            start = sel.origin_positions[0]
+            if kind == "foundation" and isinstance(dest, Suit):
+                if self.board.move_waste_to_foundation(dest):
+                    end = self.foundation_pos(dest)
+                    self.animations.schedule(card, start, end, duration=0.20)
+            elif kind == "tableau" and isinstance(dest, int):
+                if self.board.move_waste_to_tableau(dest):
+                    end = self.tableau_positions(dest)[-1]
+                    self.animations.schedule(card, start, end, duration=0.20)
+
+        elif sel.zone == "tableau":
+            target = self.board.find_auto_move_for_tableau(
+                sel.col_index, sel.card_index
+            )
+            if target is None:
+                return
+            kind, dest = target
+            if kind == "foundation" and isinstance(dest, Suit):
+                if self.board.move_tableau_to_foundation(sel.col_index, dest):
+                    end = self.foundation_pos(dest)
+                    self.animations.schedule(
+                        sel.cards[0],
+                        sel.origin_positions[0],
+                        end,
+                        duration=0.20,
+                    )
+            elif kind == "tableau" and isinstance(dest, int):
+                count = len(sel.cards)
+                if self.board.move_tableau_to_tableau(
+                    sel.col_index, sel.card_index, dest
+                ):
+                    ends = self.tableau_positions(dest)[-count:]
+                    for card, start, end in zip(
+                        sel.cards, sel.origin_positions, ends
+                    ):
+                        self.animations.schedule(
+                            card, start, end, duration=0.20
+                        )
+
+        elif sel.zone == "foundation" and sel.suit is not None:
+            target = self.board.find_auto_move_for_foundation(sel.suit)
+            if target is None:
+                return
+            _, dst_col = target
+            if self.board.move_foundation_to_tableau(sel.suit, dst_col):
+                end = self.tableau_positions(dst_col)[-1]
+                self.animations.schedule(
+                    sel.cards[0], sel.origin_positions[0], end, duration=0.20
+                )
+
+    def _current_drag_positions(self, sel: Selection) -> list[tuple[int, int]]:
+        """Return current screen (x, y) positions for all dragged cards."""
         base_x = self.mouse_pos[0] - self.drag_offset[0]
         base_y = self.mouse_pos[1] - self.drag_offset[1]
         first_ox, first_oy = sel.origin_positions[0]
+        return [
+            (base_x + (ox - first_ox), base_y + (oy - first_oy))
+            for ox, oy in sel.origin_positions
+        ]
 
-        for card, (ox, oy) in zip(sel.cards, sel.origin_positions):
-            cur_x = base_x + (ox - first_ox)
-            cur_y = base_y + (oy - first_oy)
-            if (cur_x, cur_y) != (ox, oy):
+    def _try_drop_selection(self, sel: Selection) -> bool:
+        """Attempt to place a dragged selection onto an overlapping pile."""
+        drag_positions = self._current_drag_positions(sel)
+        bx, by = drag_positions[0]
+        drop_rect = pygame.Rect(bx, by, CARD_WIDTH, CARD_HEIGHT)
+
+        candidates: list[tuple[int, str, Suit | int]] = []
+
+        if len(sel.cards) == 1:
+            for suit in Suit:
+                fx, fy = self.foundation_pos(suit)
+                f_rect = pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
+                clipped = drop_rect.clip(f_rect)
+                area = clipped.width * clipped.height
+                if area > 0:
+                    candidates.append((area, "foundation", suit))
+
+        for col in range(TABLEAU_COLUMNS):
+            positions = self.tableau_positions(col)
+            cx = self.col_x(col)
+            bottom_y = (
+                positions[-1][1] + CARD_HEIGHT + 36
+                if positions
+                else TABLEAU_TOP + CARD_HEIGHT + 36
+            )
+            col_rect = pygame.Rect(
+                cx, TABLEAU_TOP, CARD_WIDTH, bottom_y - TABLEAU_TOP
+            )
+            clipped = drop_rect.clip(col_rect)
+            area = clipped.width * clipped.height
+            if area > 0:
+                candidates.append((area, "tableau", col))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        for _, kind, dest in candidates:
+            if self._execute_drop(sel, drag_positions, kind, dest):
+                return True
+        return False
+
+    def _execute_drop(
+        self,
+        sel: Selection,
+        starts: list[tuple[int, int]],
+        kind: str,
+        dest: Suit | int,
+    ) -> bool:
+        """Validate, apply, and animate a drop onto (kind, dest)."""
+        if kind == "foundation" and isinstance(dest, Suit):
+            moved = False
+            if sel.zone == "waste":
+                moved = self.board.move_waste_to_foundation(dest)
+            elif sel.zone == "tableau":
+                col_len = len(self.board.tableau[sel.col_index])
+                if sel.card_index == col_len - 1:
+                    moved = self.board.move_tableau_to_foundation(
+                        sel.col_index, dest
+                    )
+            if moved:
+                end = self.foundation_pos(dest)
+                self.animations.schedule(
+                    sel.cards[0], starts[0], end, duration=0.12
+                )
+                return True
+            return False
+
+        if kind == "tableau" and isinstance(dest, int):
+            count = len(sel.cards)
+            moved = False
+            if sel.zone == "waste":
+                moved = self.board.move_waste_to_tableau(dest)
+            elif sel.zone == "tableau":
+                moved = self.board.move_tableau_to_tableau(
+                    sel.col_index, sel.card_index, dest
+                )
+            elif sel.zone == "foundation" and sel.suit is not None:
+                moved = self.board.move_foundation_to_tableau(sel.suit, dest)
+
+            if moved:
+                ends = self.tableau_positions(dest)[-count:]
+                for card, start, end in zip(sel.cards, starts, ends):
+                    self.animations.schedule(card, start, end, duration=0.12)
+                return True
+        return False
+
+    def _animate_snap_back(self, sel: Selection) -> None:
+        """Glide dragged cards smoothly back to their pile positions."""
+        for card, start, end in zip(
+            sel.cards,
+            self._current_drag_positions(sel),
+            sel.origin_positions,
+        ):
+            if start != end:
                 self.animations.schedule(
                     card=card,
-                    start_pos=(cur_x, cur_y),
-                    end_pos=(ox, oy),
-                    duration=0.18,
+                    start_pos=start,
+                    end_pos=end,
+                    duration=0.16,
                 )
 
     def draw(self) -> None:
-        """Render the complete board frame, highlights, and animations."""
+        """Render the complete board frame, dragged cards, and overlays."""
         self.renderer.draw_background(self.screen)
         hidden_ids = self.animations.in_flight_card_ids()
         if self.dragging and self.selected is not None:
@@ -318,6 +484,8 @@ class SolitaireGUI:
         self._draw_highlights()
         self._draw_dragged_cards()
         self.animations.draw(self.renderer, self.screen)
+        if self.game_result is not None and not self.animations.is_animating:
+            self._draw_end_overlay()
         self._draw_hud()
 
     def _draw_top_piles(self, hidden_ids: set[int]) -> None:
@@ -366,50 +534,78 @@ class SolitaireGUI:
                     self.renderer.draw_card(self.screen, card, pos)
 
     def _draw_highlights(self) -> None:
-        """Render hover, selection, and legal destination highlights."""
-        if self.animations.is_animating:
+        """Render a subtle non-spoiler outline only on the hovered pile."""
+        if (
+            self.animations.is_animating
+            or self.dragging
+            or self.hovered is None
+            or self.game_result is not None
+        ):
             return
-
-        active = self.selected if self.selected is not None else self.hovered
-        if active is None:
-            return
-
-        targets = self.get_legal_target_rects(active)
-        for target_rect in targets:
-            self.renderer.draw_highlight(self.screen, target_rect, "target")
-
-        if not self.dragging:
-            if self.selected is not None:
-                style = "selected"
-            elif targets:
-                style = "movable"
-            else:
-                style = "hover"
-            self.renderer.draw_highlight(self.screen, active.rect, style)
+        self.renderer.draw_highlight(self.screen, self.hovered.rect, "hover")
 
     def _draw_dragged_cards(self) -> None:
         """Render cards currently being dragged under the mouse cursor."""
         if not self.dragging or self.selected is None:
             return
 
-        base_x = self.mouse_pos[0] - self.drag_offset[0]
-        base_y = self.mouse_pos[1] - self.drag_offset[1]
-        first_ox, first_oy = self.selected.origin_positions[0]
-
-        for card, (ox, oy) in zip(
-            self.selected.cards, self.selected.origin_positions
-        ):
-            pos = (base_x + (ox - first_ox), base_y + (oy - first_oy))
+        positions = self._current_drag_positions(self.selected)
+        for card, pos in zip(self.selected.cards, positions):
             self.renderer.draw_card(self.screen, card, pos, elevated=True)
 
-        last_ox, last_oy = self.selected.origin_positions[-1]
+        first_x, first_y = positions[0]
+        last_y = positions[-1][1]
         drag_rect = pygame.Rect(
-            base_x,
-            base_y,
+            first_x,
+            first_y,
             CARD_WIDTH,
-            (last_oy - first_oy) + CARD_HEIGHT,
+            (last_y - first_y) + CARD_HEIGHT,
         )
         self.renderer.draw_highlight(self.screen, drag_rect, "selected")
+
+    def _draw_end_overlay(self) -> None:
+        """Draw a centered victory or no-more-moves modal banner."""
+        veil = pygame.Surface((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.SRCALPHA)
+        veil.fill((0, 0, 0, 140))
+        self.screen.blit(veil, (0, 0))
+
+        is_win = self.game_result == "win"
+        accent = (245, 200, 75) if is_win else (228, 96, 96)
+        title_txt = "VICTORY!" if is_win else "NO MORE VALID MOVES"
+        sub_txt = (
+            "All four foundations are complete!"
+            if is_win
+            else "No productive moves remain on the table."
+        )
+
+        box = pygame.Rect(0, 0, 460, 154)
+        box.center = (WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2)
+        pygame.draw.rect(
+            self.screen, (22, 25, 32), box, border_radius=CARD_RADIUS + 4
+        )
+        pygame.draw.rect(
+            self.screen,
+            accent,
+            box,
+            width=2,
+            border_radius=CARD_RADIUS + 4,
+        )
+
+        if self._banner_title_font and self._banner_sub_font:
+            title = self._banner_title_font.render(title_txt, True, accent)
+            sub = self._banner_sub_font.render(sub_txt, True, (228, 232, 238))
+            hint = self._banner_sub_font.render(
+                "Press [N] to Deal a New Game", True, (170, 178, 190)
+            )
+            self.screen.blit(
+                title, (box.centerx - title.get_width() // 2, box.top + 24)
+            )
+            self.screen.blit(
+                sub, (box.centerx - sub.get_width() // 2, box.top + 74)
+            )
+            self.screen.blit(
+                hint, (box.centerx - hint.get_width() // 2, box.top + 108)
+            )
 
     def _draw_hud(self) -> None:
         """Draw a subtle translucent status/shortcut bar along the bottom."""

@@ -1,6 +1,6 @@
-"""Solitaire board state holding stock, waste, foundations, and tableau."""
+"""Solitaire board state, move execution, auto-move, and end-game detection."""
 
-from card import Card, Suit
+from card import Card, Rank, Suit
 from deck import Deck
 from rules import (
     can_draw_from_stock,
@@ -9,6 +9,7 @@ from rules import (
 )
 
 TABLEAU_COLUMNS = 7
+CARDS_PER_SUIT = 13
 
 
 class Board:
@@ -47,6 +48,16 @@ class Board:
     def _is_valid_column(self, col_index: int) -> bool:
         """Check if a tableau column index is within valid bounds."""
         return 0 <= col_index < TABLEAU_COLUMNS
+
+    def _reveal_tableau_top(self, col_index: int) -> bool:
+        """Flip the exposed bottommost card of col_index if it is face down."""
+        column = self.tableau[col_index]
+        if column and not column[-1].face_up:
+            column[-1].face_up = True
+            return True
+        return False
+
+    # --- Move Validation Queries ---
 
     def can_draw_stock(self) -> bool:
         """Check if drawing from stock or recycling waste is allowed."""
@@ -115,6 +126,208 @@ class Board:
         if not pile or not self._is_valid_column(target_col):
             return False
         return can_move_to_tableau([pile[-1]], self.tableau[target_col])
+
+    # --- Move Execution ---
+
+    def draw_from_stock(self) -> list[Card]:
+        """Draw one card from stock to waste, or recycle waste into stock."""
+        if not self.can_draw_stock():
+            return []
+
+        if self.stock:
+            card = self.stock.pop()
+            card.face_up = True
+            self.waste.append(card)
+            return [card]
+
+        while self.waste:
+            card = self.waste.pop()
+            card.face_up = False
+            self.stock.append(card)
+        return []
+
+    def move_waste_to_foundation(
+        self,
+        target_suit: Suit | None = None,
+    ) -> bool:
+        """Move the top waste card onto a foundation pile if legal."""
+        if not self.can_move_waste_to_foundation(target_suit):
+            return False
+        card = self.waste.pop()
+        suit = target_suit if target_suit is not None else card.suit
+        self.foundations[suit].append(card)
+        return True
+
+    def move_waste_to_tableau(self, target_col: int) -> bool:
+        """Move the top waste card onto target_col if legal."""
+        if not self.can_move_waste_to_tableau(target_col):
+            return False
+        card = self.waste.pop()
+        self.tableau[target_col].append(card)
+        return True
+
+    def move_tableau_to_foundation(
+        self,
+        source_col: int,
+        target_suit: Suit | None = None,
+    ) -> bool:
+        """Move the exposed card of source_col to a foundation if legal."""
+        if not self.can_move_tableau_to_foundation(source_col, target_suit):
+            return False
+        card = self.tableau[source_col].pop()
+        suit = target_suit if target_suit is not None else card.suit
+        self.foundations[suit].append(card)
+        self._reveal_tableau_top(source_col)
+        return True
+
+    def move_tableau_to_tableau(
+        self,
+        source_col: int,
+        start_index: int,
+        target_col: int,
+    ) -> bool:
+        """Move cards from start_index..end of source_col onto target_col."""
+        if not self.can_move_tableau_to_tableau(
+            source_col, start_index, target_col
+        ):
+            return False
+        moving_cards = self.tableau[source_col][start_index:]
+        del self.tableau[source_col][start_index:]
+        self.tableau[target_col].extend(moving_cards)
+        self._reveal_tableau_top(source_col)
+        return True
+
+    def move_foundation_to_tableau(
+        self,
+        source_suit: Suit,
+        target_col: int,
+    ) -> bool:
+        """Move the top card of source_suit foundation onto target_col."""
+        if not self.can_move_foundation_to_tableau(source_suit, target_col):
+            return False
+        card = self.foundations[source_suit].pop()
+        self.tableau[target_col].append(card)
+        return True
+
+    # --- Auto-Move Target Resolution ---
+
+    def find_auto_move_for_waste(self) -> tuple[str, Suit | int] | None:
+        """Find best destination for top waste card (foundation first)."""
+        if not self.waste:
+            return None
+        if self.can_move_waste_to_foundation():
+            return ("foundation", self.waste[-1].suit)
+
+        non_empty = [c for c in range(TABLEAU_COLUMNS) if self.tableau[c]]
+        empty = [c for c in range(TABLEAU_COLUMNS) if not self.tableau[c]]
+        for col in non_empty + empty:
+            if self.can_move_waste_to_tableau(col):
+                return ("tableau", col)
+        return None
+
+    def find_auto_move_for_tableau(
+        self,
+        source_col: int,
+        start_index: int,
+    ) -> tuple[str, Suit | int] | None:
+        """Find best destination for a tableau card or sub-stack."""
+        if not self._is_valid_column(source_col):
+            return None
+        column = self.tableau[source_col]
+        if not (0 <= start_index < len(column)):
+            return None
+
+        if (
+            start_index == len(column) - 1
+            and self.can_move_tableau_to_foundation(source_col)
+        ):
+            return ("foundation", column[-1].suit)
+
+        ring = [
+            (source_col + step) % TABLEAU_COLUMNS
+            for step in range(1, TABLEAU_COLUMNS)
+        ]
+        non_empty = [c for c in ring if self.tableau[c]]
+        empty = [c for c in ring if not self.tableau[c]]
+        for col in non_empty + empty:
+            if self.can_move_tableau_to_tableau(source_col, start_index, col):
+                return ("tableau", col)
+        return None
+
+    def find_auto_move_for_foundation(
+        self,
+        source_suit: Suit,
+    ) -> tuple[str, int] | None:
+        """Find first valid tableau column for top card of source_suit."""
+        non_empty = [c for c in range(TABLEAU_COLUMNS) if self.tableau[c]]
+        empty = [c for c in range(TABLEAU_COLUMNS) if not self.tableau[c]]
+        for col in non_empty + empty:
+            if self.can_move_foundation_to_tableau(source_suit, col):
+                return ("tableau", col)
+        return None
+
+    # --- End-of-Game Detection ---
+
+    def is_won(self) -> bool:
+        """Return True when all four foundation piles contain 13 cards."""
+        return all(
+            len(pile) == CARDS_PER_SUIT for pile in self.foundations.values()
+        )
+
+    def has_productive_moves(self) -> bool:
+        """Return True if at least one progress-making move remains."""
+        # 1. Any tableau card can move up to its foundation
+        for col in range(TABLEAU_COLUMNS):
+            if self.can_move_tableau_to_foundation(col):
+                return True
+
+        # 2. Any tableau move reveals a hidden card, frees a column, or
+        #    exposes a card that can immediately move to a foundation
+        for src in range(TABLEAU_COLUMNS):
+            column = self.tableau[src]
+            if not column:
+                continue
+            first_up = next(
+                (i for i, card in enumerate(column) if card.face_up),
+                len(column),
+            )
+            for idx in range(first_up, len(column)):
+                for dst in range(TABLEAU_COLUMNS):
+                    if not self.can_move_tableau_to_tableau(src, idx, dst):
+                        continue
+                    if idx == first_up:
+                        if first_up > 0 or bool(self.tableau[dst]):
+                            return True
+                    else:
+                        exposed = column[idx - 1]
+                        pile = self.foundations[exposed.suit]
+                        if can_move_to_foundation(exposed, exposed.suit, pile):
+                            return True
+
+        # 3. Any card in stock or waste can play to foundation or tableau
+        for card in self.stock + self.waste:
+            probe = Card(card.suit, card.rank, face_up=True)
+            if can_move_to_foundation(
+                probe, probe.suit, self.foundations[probe.suit]
+            ):
+                return True
+            for col in range(TABLEAU_COLUMNS):
+                if can_move_to_tableau([probe], self.tableau[col]):
+                    return True
+
+        return False
+
+    def is_lost(self) -> bool:
+        """Return True when the board is active, not won, and deadlocked."""
+        has_cards = bool(
+            self.stock
+            or self.waste
+            or any(self.tableau)
+            or any(self.foundations.values())
+        )
+        if not has_cards or self.is_won():
+            return False
+        return not self.has_productive_moves()
 
     def render_text(self) -> str:
         """Return a plain-text representation of the current board state."""

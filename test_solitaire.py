@@ -1,4 +1,4 @@
-"""Unit tests and console check for Phases 1 and 2 of Solitaire."""
+"""Unit tests and console check for Phases 1, 2, and 3 of Solitaire."""
 
 import os
 import unittest
@@ -239,27 +239,162 @@ class TestPhase2GUI(unittest.TestCase):
         self.assertFalse(manager.is_animating)
         self.assertEqual(completed, [True])
 
-    def test_gui_hit_testing_and_legal_target_highlights(self) -> None:
-        """GUI selects face-up cards, rejects face-down, and finds targets."""
+    def test_gui_hit_testing_and_non_spoiler_hover(self) -> None:
+        """GUI selects face-up cards, rejects face-down, and draws cleanly."""
         gui = SolitaireGUI()
         gui.start_new_deal(seed=42)
         gui.animations.update(2.0)
 
-        # In seed=42, C0 has [2♠] and C2 top card is [3♥] (legal destination)
         c0_pos = gui.tableau_positions(0)[0]
         sel = gui.hit_test((c0_pos[0] + 10, c0_pos[1] + 10))
         self.assertIsNotNone(sel)
         assert sel is not None
         self.assertEqual(sel.zone, "tableau")
-        targets = gui.get_legal_target_rects(sel)
-        self.assertEqual(len(targets), 1)
 
-        # Face-down card at top of C6 (index 0) must not be selectable
         hx, hy = gui.tableau_positions(6)[0]
         hidden_sel = gui.hit_test((hx + 10, hy + 5))
         self.assertIsNone(hidden_sel)
 
+        gui.hovered = sel
         gui.draw()
+
+    def test_gui_click_auto_move_and_drag_drop(self) -> None:
+        """Clicking auto-moves cards and dragging drops onto valid piles."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=42)
+        gui.animations.update(2.0)
+
+        # Seed 42: C0=[2♠], C1=[##, 9♥], C2=[##, ##, 3♥], C4=[..., 8♦],
+        # C5=[..., 10♣]. Click C0 [2♠] -> auto-moves onto C2 [3♥]
+        c0_x, c0_y = gui.tableau_positions(0)[0]
+        click_pt = (c0_x + 15, c0_y + 15)
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": click_pt}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": click_pt}
+            )
+        )
+        self.assertEqual(len(gui.board.tableau[0]), 0)
+        self.assertEqual(len(gui.board.tableau[2]), 4)
+        gui.animations.update(1.0)
+
+        # Drag C1 [9♥] onto C5 [10♣] and verify exposed card flips face up
+        c1_x, c1_y = gui.tableau_positions(1)[-1]
+        c5_x, c5_y = gui.tableau_positions(5)[-1]
+        start_pt = (c1_x + 20, c1_y + 20)
+        drop_pt = (c5_x + 20, c5_y + 20)
+
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": start_pt}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(pygame.MOUSEMOTION, {"pos": drop_pt})
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": drop_pt}
+            )
+        )
+        self.assertEqual(len(gui.board.tableau[1]), 1)
+        self.assertTrue(gui.board.tableau[1][0].face_up)
+        self.assertEqual(gui.board.tableau[5][-1].rank, Rank.NINE)
+
+
+class TestPhase3MovesAndEndgame(unittest.TestCase):
+    """Verify move execution, circular auto-move, and win/loss detection."""
+
+    def test_stock_draw_and_waste_recycle(self) -> None:
+        """Drawing empties stock into waste, then recycles in same order."""
+        board = Board()
+        c1 = Card(Suit.SPADES, Rank.FOUR, face_up=False)
+        c2 = Card(Suit.HEARTS, Rank.SEVEN, face_up=False)
+        board.stock = [c2, c1]
+
+        drawn_first = board.draw_from_stock()
+        self.assertEqual(drawn_first, [c1])
+        self.assertTrue(c1.face_up)
+
+        drawn_second = board.draw_from_stock()
+        self.assertEqual(drawn_second, [c2])
+        self.assertEqual(len(board.stock), 0)
+
+        recycled = board.draw_from_stock()
+        self.assertEqual(recycled, [])
+        self.assertEqual(board.stock, [c2, c1])
+        self.assertTrue(all(not c.face_up for c in board.stock))
+
+    def test_tableau_sub_stack_move_and_auto_flip(self) -> None:
+        """Moving a sub-stack transfers all cards and flips hidden top."""
+        board = Board()
+        hidden = Card(Suit.CLUBS, Rank.TWO, face_up=False)
+        seven_s = Card(Suit.SPADES, Rank.SEVEN, face_up=True)
+        six_h = Card(Suit.HEARTS, Rank.SIX, face_up=True)
+        eight_d = Card(Suit.DIAMONDS, Rank.EIGHT, face_up=True)
+
+        board.tableau[0] = [hidden, seven_s, six_h]
+        board.tableau[1] = [eight_d]
+
+        self.assertTrue(board.move_tableau_to_tableau(0, 1, 1))
+        self.assertEqual(board.tableau[0], [hidden])
+        self.assertTrue(hidden.face_up)
+        self.assertEqual(board.tableau[1], [eight_d, seven_s, six_h])
+
+    def test_auto_move_priority_and_circular_switching(self) -> None:
+        """Auto-move prioritizes foundation and cycles valid tableau cols."""
+        board = Board()
+        board.tableau[0] = [Card(Suit.HEARTS, Rank.ACE, face_up=True)]
+        board.tableau[1] = [Card(Suit.SPADES, Rank.TWO, face_up=True)]
+
+        # Ace goes to Hearts foundation rather than onto [2♠]
+        self.assertEqual(
+            board.find_auto_move_for_tableau(0, 0),
+            ("foundation", Suit.HEARTS),
+        )
+
+        # Circular tableau switching: [6♠] jumps to col 3, then to col 5
+        board.reset()
+        six_s = Card(Suit.SPADES, Rank.SIX, face_up=True)
+        board.tableau[1] = [six_s]
+        board.tableau[3] = [Card(Suit.HEARTS, Rank.SEVEN, face_up=True)]
+        board.tableau[5] = [Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)]
+
+        first_target = board.find_auto_move_for_tableau(1, 0)
+        self.assertEqual(first_target, ("tableau", 3))
+        board.move_tableau_to_tableau(1, 0, 3)
+
+        second_target = board.find_auto_move_for_tableau(3, 1)
+        self.assertEqual(second_target, ("tableau", 5))
+
+    def test_win_and_deadlock_loss_detection(self) -> None:
+        """Detect victory at 52 cards and deadlock while ignoring loops."""
+        board = Board()
+        for suit in Suit:
+            board.foundations[suit] = [
+                Card(suit, rank, face_up=True) for rank in Rank
+            ]
+        self.assertTrue(board.is_won())
+        self.assertFalse(board.is_lost())
+
+        # Deadlocked board where [6♠] could bounce between [7♥] and [7♦]
+        # forever without revealing any face-down card or freeing a column
+        board.reset()
+        board.tableau[0] = [
+            Card(Suit.HEARTS, Rank.SEVEN, face_up=True),
+            Card(Suit.SPADES, Rank.SIX, face_up=True),
+        ]
+        board.tableau[1] = [Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)]
+        self.assertFalse(board.is_won())
+        self.assertTrue(board.is_lost())
+
+        # Adding a playable Ace to stock makes the board NOT lost
+        board.stock = [Card(Suit.CLUBS, Rank.ACE, face_up=False)]
+        self.assertFalse(board.is_lost())
 
 
 if __name__ == "__main__":
