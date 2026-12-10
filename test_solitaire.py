@@ -354,6 +354,70 @@ class TestPhase2GUI(unittest.TestCase):
         )
         self.assertEqual(gui.game_result, "loss")
 
+    def test_gui_auto_complete_popup_and_cascade(self) -> None:
+        """Auto-complete popup supports manual dismiss and cascades to win."""
+        board = Board()
+        for suit in Suit:
+            board.foundations[suit] = [
+                Card(suit, rank, face_up=True)
+                for rank in Rank
+                if rank <= Rank.JACK
+            ]
+        # Remaining Queens and Kings split across tableau, waste, and stock
+        board.tableau[0] = [
+            Card(Suit.SPADES, Rank.KING, face_up=True),
+            Card(Suit.HEARTS, Rank.QUEEN, face_up=True),
+        ]
+        board.tableau[1] = [
+            Card(Suit.HEARTS, Rank.KING, face_up=True),
+            Card(Suit.SPADES, Rank.QUEEN, face_up=True),
+        ]
+        board.tableau[2] = [Card(Suit.DIAMONDS, Rank.KING, face_up=True)]
+        board.waste = [
+            Card(Suit.DIAMONDS, Rank.QUEEN, face_up=True),
+            Card(Suit.CLUBS, Rank.KING, face_up=True),
+        ]
+        board.stock = [Card(Suit.CLUBS, Rank.QUEEN, face_up=False)]
+
+        gui = SolitaireGUI(board=board)
+        self.assertTrue(gui.show_auto_complete_prompt)
+        gui.draw()
+
+        # Click "Play Manually" button to dismiss the popup
+        _, _, manual_btn = gui._auto_complete_dialog_rects()
+        manual_pt = manual_btn.center
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": manual_pt}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": manual_pt}
+            )
+        )
+        self.assertFalse(gui.show_auto_complete_prompt)
+        self.assertTrue(gui.auto_complete_dismissed)
+
+        # Press [A] to trigger the curved auto-complete cascade
+        gui.handle_event(
+            pygame.event.Event(pygame.KEYDOWN, {"key": pygame.K_a})
+        )
+        self.assertTrue(gui.auto_completing)
+
+        # Mid-flight arc lifts the first card above a straight horizontal line
+        first_anim = gui.animations.animations[0]
+        first_anim.start_pos = (100.0, 100.0)
+        first_anim.end_pos = (300.0, 100.0)
+        first_anim.elapsed = first_anim.duration * 0.5
+        self.assertLess(first_anim.current_pos[1], 100)
+
+        gui.update(2.0)
+        gui.draw()
+        gui.update(1.0)
+        self.assertTrue(gui.board.is_won())
+        self.assertEqual(gui.game_result, "win")
+
 
 class TestPhase3MovesAndEndgame(unittest.TestCase):
     """Verify move execution, circular auto-move, and win/loss detection."""
@@ -487,6 +551,46 @@ class TestPhase3MovesAndEndgame(unittest.TestCase):
         ]
         board.tableau[1] = [Card(Suit.HEARTS, Rank.SIX, face_up=True)]
         self.assertTrue(board.is_lost())
+
+    def test_auto_complete_eligibility_and_lowest_rank_order(self) -> None:
+        """Auto-complete requires revealed cards and picks lowest rank next."""
+        board = Board()
+        for suit in Suit:
+            board.foundations[suit] = [
+                Card(suit, rank, face_up=True)
+                for rank in Rank
+                if rank <= Rank.TEN
+            ]
+        board.tableau[0] = [
+            Card(Suit.SPADES, Rank.KING, face_up=True),
+            Card(Suit.HEARTS, Rank.QUEEN, face_up=True),
+            Card(Suit.SPADES, Rank.JACK, face_up=True),
+        ]
+        board.tableau[1] = [
+            Card(Suit.HEARTS, Rank.KING, face_up=True),
+            Card(Suit.SPADES, Rank.QUEEN, face_up=True),
+            Card(Suit.HEARTS, Rank.JACK, face_up=True),
+        ]
+        board.tableau[2] = [
+            Card(Suit.CLUBS, Rank.KING, face_up=True),
+            Card(Suit.DIAMONDS, Rank.QUEEN, face_up=True),
+        ]
+        board.tableau[3] = [
+            Card(Suit.DIAMONDS, Rank.KING, face_up=True),
+            Card(Suit.CLUBS, Rank.QUEEN, face_up=True),
+        ]
+        board.waste = [Card(Suit.DIAMONDS, Rank.JACK, face_up=True)]
+        board.stock = [Card(Suit.CLUBS, Rank.JACK, face_up=False)]
+        self.assertTrue(board.can_auto_complete())
+
+        # Any face-down card on the tableau blocks auto-complete
+        board.tableau[3][0].face_up = False
+        self.assertFalse(board.can_auto_complete())
+        board.tableau[3][0].face_up = True
+
+        # Waste J♦ is tied at lowest rank (11), so Jacks move before Queens
+        first_src = board.next_auto_complete_source()
+        self.assertEqual(first_src, ("waste", -1))
 
 
 if __name__ == "__main__":

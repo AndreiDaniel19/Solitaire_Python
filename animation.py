@@ -20,6 +20,7 @@ class CardAnimation:
     end_pos: Point
     duration: float = 0.22
     delay: float = 0.0
+    arc_height: float = 0.0
     elapsed: float = 0.0
     on_complete: Callable[[], None] | None = None
 
@@ -42,9 +43,14 @@ class CardAnimation:
         raw_t = (self.elapsed - self.delay) / self.duration
         clamped_t = min(max(raw_t, 0.0), 1.0)
         eased_t = 1.0 - (1.0 - clamped_t) ** 3
+        arc_lift = 4.0 * self.arc_height * clamped_t * (1.0 - clamped_t)
 
         x = self.start_pos[0] + (self.end_pos[0] - self.start_pos[0]) * eased_t
-        y = self.start_pos[1] + (self.end_pos[1] - self.start_pos[1]) * eased_t
+        y = (
+            self.start_pos[1]
+            + (self.end_pos[1] - self.start_pos[1]) * eased_t
+            - arc_lift
+        )
         return (int(round(x)), int(round(y)))
 
 
@@ -70,6 +76,7 @@ class AnimationManager:
         end_pos: tuple[int, int],
         duration: float = 0.22,
         delay: float = 0.0,
+        arc_height: float = 0.0,
         on_complete: Callable[[], None] | None = None,
     ) -> None:
         """Queue a smooth flight animation for card."""
@@ -80,6 +87,7 @@ class AnimationManager:
                 end_pos=(float(end_pos[0]), float(end_pos[1])),
                 duration=duration,
                 delay=delay,
+                arc_height=arc_height,
                 on_complete=on_complete,
             )
         )

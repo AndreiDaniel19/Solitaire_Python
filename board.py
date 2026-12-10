@@ -274,6 +274,74 @@ class Board:
             len(pile) == CARDS_PER_SUIT for pile in self.foundations.values()
         )
 
+    def _clone(self) -> "Board":
+        """Create a lightweight logical copy of the board for simulation."""
+        copy_board = Board()
+        copy_board.stock = [
+            Card(c.suit, c.rank, c.face_up) for c in self.stock
+        ]
+        copy_board.waste = [
+            Card(c.suit, c.rank, c.face_up) for c in self.waste
+        ]
+        for suit, pile in self.foundations.items():
+            copy_board.foundations[suit] = [
+                Card(c.suit, c.rank, c.face_up) for c in pile
+            ]
+        for idx, col in enumerate(self.tableau):
+            copy_board.tableau[idx] = [
+                Card(c.suit, c.rank, c.face_up) for c in col
+            ]
+        return copy_board
+
+    def can_auto_complete(self) -> bool:
+        """Return True when all tableau cards are up and game can auto-win."""
+        if self.is_won():
+            return False
+        has_remaining = (
+            bool(self.stock) or bool(self.waste) or any(self.tableau)
+        )
+        if not has_remaining:
+            return False
+        for col in self.tableau:
+            if any(not card.face_up for card in col):
+                return False
+            for upper, lower in zip(col, col[1:]):
+                if upper.rank <= lower.rank:
+                    return False
+
+        sim = self._clone()
+        draws_since_play = 0
+        while not sim.is_won():
+            source = sim.next_auto_complete_source()
+            if source is not None:
+                zone, col_idx = source
+                if zone == "waste":
+                    sim.move_waste_to_foundation()
+                else:
+                    sim.move_tableau_to_foundation(col_idx)
+                draws_since_play = 0
+            else:
+                max_cycle = len(sim.stock) + len(sim.waste) + 2
+                if not sim.can_draw_stock() or draws_since_play >= max_cycle:
+                    return False
+                sim.draw_from_stock()
+                draws_since_play += 1
+        return True
+
+    def next_auto_complete_source(self) -> tuple[str, int] | None:
+        """Return ('waste', -1) or ('tableau', col) for lowest next card."""
+        candidates: list[tuple[Rank, str, int]] = []
+        if self.can_move_waste_to_foundation():
+            candidates.append((self.waste[-1].rank, "waste", -1))
+        for col in range(TABLEAU_COLUMNS):
+            if self.can_move_tableau_to_foundation(col):
+                card = self.tableau[col][-1]
+                candidates.append((card.rank, "tableau", col))
+        if not candidates:
+            return None
+        _, zone, col_idx = min(candidates, key=lambda item: item[0])
+        return (zone, col_idx)
+
     def has_productive_moves(self) -> bool:
         """Return True if at least one progress-making move remains."""
         # 1. Any tableau card can move up to its foundation
