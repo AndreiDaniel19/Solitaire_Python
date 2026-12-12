@@ -762,8 +762,11 @@ class TestPhase4UndoRedo(unittest.TestCase):
         self.assertTrue(gui.board.tableau[1][0].face_up)
         gui.animations.update(1.0)
 
-        # Click bottom New Deal button -> fresh deal clears undo/redo
+        # Click bottom New Deal button -> opens chooser; confirm deals fresh
         self._click(gui, btns["new_deal"].center)
+        self.assertEqual(gui._pending_draw_count, 1)
+        _, _, deal_btn, _ = gui._new_deal_dialog_rects()
+        self._click(gui, deal_btn.center)
         self.assertFalse(gui.board.can_undo())
         self.assertFalse(gui.board.can_redo())
 
@@ -797,11 +800,137 @@ class TestPhase4UndoRedo(unittest.TestCase):
         gui.animations.update(1.0)
         self.assertEqual(gui.game_result, "loss")
 
-        # Click New Deal on the Loss modal -> deals fresh 52-card game
+        # Click New Deal on the Loss modal -> opens chooser; confirm deals
         _, _, modal_deal = gui._end_dialog_rects()
         self._click(gui, modal_deal.center)
+        self.assertIsNotNone(gui._pending_draw_count)
+        _, opt_rects, deal_btn, _ = gui._new_deal_dialog_rects()
+        self._click(gui, opt_rects[3].center)
+        self._click(gui, deal_btn.center)
         self.assertIsNone(gui.game_result)
+        self.assertEqual(gui.board.draw_count, 3)
         self.assertEqual(len(gui.board.stock), 24)
+
+    def test_multi_draw_partial_batch_recycle_and_undo_redo(self) -> None:
+        """Draw-3 pulls 3 then 2, tracks recycles, and undoes/redoes."""
+        with self.assertRaises(ValueError):
+            Board(draw_count=4)
+
+        board = Board(draw_count=3)
+        cards = [
+            Card(Suit.CLUBS, Rank(r), face_up=False) for r in range(2, 7)
+        ]
+        board.stock = list(cards)
+
+        first = board.draw_from_stock()
+        self.assertEqual(len(first), 3)
+        self.assertEqual(first, [cards[4], cards[3], cards[2]])
+        self.assertTrue(all(c.face_up for c in board.waste))
+
+        second = board.draw_from_stock()
+        self.assertEqual(len(second), 2)
+        self.assertEqual(second, [cards[1], cards[0]])
+        self.assertEqual(len(board.stock), 0)
+
+        recycled = board.draw_from_stock()
+        self.assertEqual(recycled, [])
+        self.assertEqual(board.recycle_count, 1)
+        self.assertEqual(board.stock, cards)
+
+        # Undo recycle -> recycle_count drops back to 0 and waste has 5 cards
+        board.undo()
+        self.assertEqual(board.recycle_count, 0)
+        self.assertEqual(len(board.waste), 5)
+
+        # Undo partial 2-card draw -> 2 face-down cards back on stock
+        board.undo()
+        self.assertEqual(len(board.waste), 3)
+        self.assertEqual(board.stock, [cards[0], cards[1]])
+        self.assertTrue(all(not c.face_up for c in board.stock))
+
+        # Redo both steps -> stock full again and recycle_count == 1
+        board.redo()
+        board.redo()
+        self.assertEqual(board.recycle_count, 1)
+        self.assertEqual(len(board.stock), 5)
+
+    def test_multi_draw_reachability_buried_vs_parity_shift(self) -> None:
+        """Draw-3 flags buried Ace as lost unless recycle parity exposes it."""
+        board = Board(draw_count=3)
+        board.tableau[0] = [
+            Card(Suit.HEARTS, Rank.SEVEN, face_up=True),
+            Card(Suit.SPADES, Rank.SIX, face_up=True),
+        ]
+        board.tableau[1] = [Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)]
+
+        # Stock (top is rightmost A♣): drawing 3 puts [A♣, J♠, 10♣] in waste
+        # so only 10♣ ever surfaces; A♣ stays permanently buried -> lost!
+        ace_c = Card(Suit.CLUBS, Rank.ACE, face_up=False)
+        jack_s = Card(Suit.SPADES, Rank.JACK, face_up=False)
+        ten_c = Card(Suit.CLUBS, Rank.TEN, face_up=False)
+        board.stock = [ten_c, jack_s, ace_c]
+        self.assertTrue(board.is_lost())
+
+        # With [9♣] already in waste, pass 1 yields [9♣, J♠, A♣, 10♣], recycle
+        # yields stock=[10♣, A♣, J♠, 9♣], and pass 2 draws [9♣, J♠, A♣] ->
+        # A♣ surfaces on top of waste! Not lost!
+        board.waste = [Card(Suit.CLUBS, Rank.NINE, face_up=True)]
+        board.stock = [ten_c, ace_c, jack_s]
+        self.assertFalse(board.is_lost())
+
+    def test_gui_fanned_waste_and_new_deal_draw_chooser(self) -> None:
+        """New Deal popup picks Draw 1/2/3 without mid-game draw button."""
+        gui = SolitaireGUI()
+        btns = gui._bottom_bar_rects()
+        self.assertNotIn("draw_mode", btns)
+
+        # Initial empty-board dialog has no Cancel button; pick Draw 3 & deal
+        gui.open_new_deal_dialog()
+        _, opt_rects, deal_btn, cancel_btn = gui._new_deal_dialog_rects()
+        self.assertIsNone(cancel_btn)
+        self._click(gui, opt_rects[3].center)
+        self._click(gui, deal_btn.center)
+        gui.animations.update(2.0)
+        self.assertEqual(gui.board.draw_count, 3)
+
+        # Draw 3 cards from stock -> waste fans out horizontally
+        sx, sy = gui.stock_pos
+        self._click(gui, (sx + 20, sy + 20))
+        gui.animations.update(1.0)
+        self.assertEqual(len(gui.board.waste), 3)
+        fan_pos = gui.waste_fan_positions()
+        self.assertEqual(len(fan_pos), 3)
+        self.assertGreater(fan_pos[2][0], fan_pos[0][0])
+
+        # Left edge of buried 1st fanned card is not selectable; top card is
+        buried_pt = (fan_pos[0][0] + 5, fan_pos[0][1] + 20)
+        self.assertIsNone(gui.hit_test(buried_pt))
+        top_hit = gui.hit_test((fan_pos[2][0] + 20, fan_pos[2][1] + 20))
+        self.assertIsNotNone(top_hit)
+        assert top_hit is not None
+        self.assertEqual(top_hit.zone, "waste")
+
+        # Mid-game New Deal pre-selects Draw 3 and offers Cancel to keep game
+        self._click(gui, btns["new_deal"].center)
+        self.assertEqual(gui._pending_draw_count, 3)
+        gui.draw()
+        _, opt_rects, deal_btn, cancel_btn = gui._new_deal_dialog_rects()
+        self.assertIsNotNone(cancel_btn)
+        assert cancel_btn is not None
+        self._click(gui, cancel_btn.center)
+        self.assertIsNone(gui._pending_draw_count)
+        self.assertEqual(gui.board.draw_count, 3)
+        self.assertEqual(len(gui.board.waste), 3)
+
+        # Reopen New Deal, choose Draw 2, and click Deal Cards
+        self._click(gui, btns["new_deal"].center)
+        _, opt_rects, deal_btn, _ = gui._new_deal_dialog_rects()
+        self._click(gui, opt_rects[2].center)
+        self._click(gui, deal_btn.center)
+        self.assertIsNone(gui._pending_draw_count)
+        self.assertEqual(gui.board.draw_count, 2)
+        self.assertEqual(len(gui.board.waste), 0)
+        self.assertFalse(gui.board.can_undo())
 
 
 if __name__ == "__main__":

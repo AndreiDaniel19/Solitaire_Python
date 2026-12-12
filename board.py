@@ -13,6 +13,7 @@ from rules import (
 
 TABLEAU_COLUMNS = 7
 CARDS_PER_SUIT = 13
+VALID_DRAW_COUNTS = (1, 2, 3)
 
 
 class MoveKind(Enum):
@@ -43,7 +44,11 @@ class MoveRecord:
 class Board:
     """Logical representation of the Klondike Solitaire table."""
 
-    def __init__(self) -> None:
+    def __init__(self, draw_count: int = 1) -> None:
+        if draw_count not in VALID_DRAW_COUNTS:
+            raise ValueError(f"draw_count must be one of {VALID_DRAW_COUNTS}.")
+        self.draw_count: int = draw_count
+        self.recycle_count: int = 0
         self.stock: list[Card] = []
         self.waste: list[Card] = []
         self.foundations: dict[Suit, list[Card]] = {suit: [] for suit in Suit}
@@ -51,14 +56,21 @@ class Board:
         self.undo_stack: list[MoveRecord] = []
         self.redo_stack: list[MoveRecord] = []
 
+    def set_draw_count(self, draw_count: int) -> None:
+        """Configure how many cards are drawn per stock click (1, 2, or 3)."""
+        if draw_count not in VALID_DRAW_COUNTS:
+            raise ValueError(f"draw_count must be one of {VALID_DRAW_COUNTS}.")
+        self.draw_count = draw_count
+
     def reset(self) -> None:
-        """Clear all piles and move history stacks on the board."""
+        """Clear all piles, recycle counter, and move history stacks."""
         self.stock.clear()
         self.waste.clear()
         for pile in self.foundations.values():
             pile.clear()
         for column in self.tableau:
             column.clear()
+        self.recycle_count = 0
         self.undo_stack.clear()
         self.redo_stack.clear()
 
@@ -175,18 +187,22 @@ class Board:
         return bool(self.redo_stack)
 
     def draw_from_stock(self) -> list[Card]:
-        """Draw one card from stock to waste, or recycle waste into stock."""
+        """Draw up to draw_count cards from stock, or recycle waste."""
         if not self.can_draw_stock():
             return []
 
         if self.stock:
-            card = self.stock.pop()
-            card.face_up = True
-            self.waste.append(card)
+            count = min(self.draw_count, len(self.stock))
+            drawn: list[Card] = []
+            for _ in range(count):
+                card = self.stock.pop()
+                card.face_up = True
+                self.waste.append(card)
+                drawn.append(card)
             self._record_move(
-                MoveRecord(kind=MoveKind.STOCK_DRAW, cards=(card,))
+                MoveRecord(kind=MoveKind.STOCK_DRAW, cards=tuple(drawn))
             )
-            return [card]
+            return drawn
 
         recycled: list[Card] = []
         while self.waste:
@@ -194,6 +210,7 @@ class Board:
             card.face_up = False
             self.stock.append(card)
             recycled.append(card)
+        self.recycle_count += 1
         self._record_move(
             MoveRecord(kind=MoveKind.STOCK_RECYCLE, cards=tuple(recycled))
         )
@@ -320,6 +337,7 @@ class Board:
                 card = self.stock.pop()
                 card.face_up = True
                 self.waste.append(card)
+            self.recycle_count = max(0, self.recycle_count - 1)
         elif (
             kind == MoveKind.WASTE_TO_FOUNDATION
             and record.target_suit is not None
@@ -372,6 +390,7 @@ class Board:
                 card = self.waste.pop()
                 card.face_up = False
                 self.stock.append(card)
+            self.recycle_count += 1
         elif (
             kind == MoveKind.WASTE_TO_FOUNDATION
             and record.target_suit is not None
@@ -473,7 +492,8 @@ class Board:
 
     def _clone(self) -> "Board":
         """Create a lightweight logical copy of the board for simulation."""
-        copy_board = Board()
+        copy_board = Board(draw_count=self.draw_count)
+        copy_board.recycle_count = self.recycle_count
         copy_board.stock = [
             Card(c.suit, c.rank, c.face_up) for c in self.stock
         ]
@@ -518,7 +538,7 @@ class Board:
                     sim.move_tableau_to_foundation(col_idx)
                 draws_since_play = 0
             else:
-                max_cycle = len(sim.stock) + len(sim.waste) + 2
+                max_cycle = 2 * (len(sim.stock) + len(sim.waste)) + 4
                 if not sim.can_draw_stock() or draws_since_play >= max_cycle:
                     return False
                 sim.draw_from_stock()
@@ -538,6 +558,47 @@ class Board:
             return None
         _, zone, col_idx = min(candidates, key=lambda item: item[0])
         return (zone, col_idx)
+
+    def _reachable_stock_waste_cards(self) -> list[Card]:
+        """Return stock/waste cards reachable as waste top via cycling."""
+        if self.draw_count == 1:
+            return self.stock + self.waste
+
+        sim_stock = list(self.stock)
+        sim_waste = list(self.waste)
+        if not sim_stock and not sim_waste:
+            return []
+
+        reachable: list[Card] = []
+        seen_cards: set[int] = set()
+        visited_states: set[
+            tuple[tuple[int, ...], tuple[int, ...]]
+        ] = set()
+
+        while True:
+            if sim_waste:
+                top = sim_waste[-1]
+                if id(top) not in seen_cards:
+                    seen_cards.add(id(top))
+                    reachable.append(top)
+
+            state = (
+                tuple(id(c) for c in sim_stock),
+                tuple(id(c) for c in sim_waste),
+            )
+            if state in visited_states:
+                break
+            visited_states.add(state)
+
+            if sim_stock:
+                count = min(self.draw_count, len(sim_stock))
+                for _ in range(count):
+                    sim_waste.append(sim_stock.pop())
+            else:
+                while sim_waste:
+                    sim_stock.append(sim_waste.pop())
+
+        return reachable
 
     def has_productive_moves(self) -> bool:
         """Return True if at least one progress-making move remains."""
@@ -569,8 +630,8 @@ class Board:
                         if can_move_to_foundation(exposed, exposed.suit, pile):
                             return True
 
-        # 3. Any card in stock or waste can play to foundation or tableau
-        for card in self.stock + self.waste:
+        # 3. Any reachable stock/waste card can play to foundation or tableau
+        for card in self._reachable_stock_waste_cards():
             probe = Card(card.suit, card.rank, face_up=True)
             if can_move_to_foundation(
                 probe, probe.suit, self.foundations[probe.suit]
@@ -593,7 +654,7 @@ class Board:
     ) -> bool:
         """Check if pulled_card placed onto dst_col unlocks real progress."""
         target = [pulled_card]
-        for card in self.stock + self.waste:
+        for card in self._reachable_stock_waste_cards():
             probe = Card(card.suit, card.rank, face_up=True)
             if can_move_to_tableau([probe], target):
                 return True

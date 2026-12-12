@@ -6,7 +6,13 @@ import math
 import pygame
 
 from animation import AnimationManager
-from board import TABLEAU_COLUMNS, Board, MoveKind, MoveRecord
+from board import (
+    TABLEAU_COLUMNS,
+    VALID_DRAW_COUNTS,
+    Board,
+    MoveKind,
+    MoveRecord,
+)
 from card import Card, Suit
 from card_renderer import CardRenderer
 from rules import is_valid_tableau_sequence
@@ -36,6 +42,8 @@ AUTO_COMPLETE_ARC = 28.0
 FOUNDATION_PULSE_TIME = 0.22
 BOTTOM_BAR_HEIGHT = 48
 UNDO_REDO_DURATION = 0.16
+WASTE_FAN_OFFSET = 38
+STOCK_DRAW_STAGGER = 0.035
 
 
 @dataclass(frozen=True)
@@ -106,6 +114,7 @@ class SolitaireGUI:
         self._ui_redo_stack: list[_UiState] = []
         self._loss_suppressed: bool = False
         self._pressed_ui_btn: str | None = None
+        self._pending_draw_count: int | None = None
         self._reset_stock_cycle()
         self._refresh_game_result()
 
@@ -121,8 +130,24 @@ class SolitaireGUI:
 
     @property
     def waste_pos(self) -> tuple[int, int]:
-        """Return the top-left screen position of the waste pile."""
+        """Return the base top-left screen position of the waste slot."""
         return (self.col_x(1), TOP_MARGIN)
+
+    def waste_fan_positions(self) -> list[tuple[int, int]]:
+        """Return screen positions for visible fanned waste cards."""
+        if not self.board.waste:
+            return []
+        wx, wy = self.waste_pos
+        fan_count = min(len(self.board.waste), self.board.draw_count)
+        return [
+            (wx + idx * WASTE_FAN_OFFSET, wy) for idx in range(fan_count)
+        ]
+
+    @property
+    def waste_top_pos(self) -> tuple[int, int]:
+        """Return screen position of the playable topmost waste card."""
+        positions = self.waste_fan_positions()
+        return positions[-1] if positions else self.waste_pos
 
     def foundation_pos(self, suit: Suit) -> tuple[int, int]:
         """Return the top-left screen position for suit's foundation slot."""
@@ -184,6 +209,7 @@ class SolitaireGUI:
         self._ui_redo_stack.clear()
         self._loss_suppressed = False
         self._pressed_ui_btn = None
+        self._pending_draw_count = None
         for suit in Suit:
             self._foundation_pulses[suit] = 0.0
         self.board.deal_new_game(seed=seed)
@@ -206,10 +232,16 @@ class SolitaireGUI:
                 order += 1
 
     def _reset_stock_cycle(self) -> None:
-        """Reset unseen stock/waste count after a productive board move."""
-        self._unseen_stock_cards = len(self.board.stock) + max(
-            0, len(self.board.waste) - 1
-        )
+        """Reset unseen stock/waste budget after a productive board move."""
+        stock_len = len(self.board.stock)
+        waste_len = len(self.board.waste)
+        draw_n = self.board.draw_count
+        if waste_len == 0:
+            self._unseen_stock_cards = stock_len
+        elif waste_len % draw_n != 0:
+            self._unseen_stock_cards = 2 * stock_len + waste_len
+        else:
+            self._unseen_stock_cards = stock_len + max(0, waste_len - draw_n)
         self._stock_exhausted = False
 
     def _refresh_game_result(self) -> None:
@@ -244,8 +276,38 @@ class SolitaireGUI:
             not self.auto_completing
             and self.game_result is None
             and not self.show_auto_complete_prompt
+            and self._pending_draw_count is None
             and self.board.can_redo()
         )
+
+    def _has_dealt_cards(self) -> bool:
+        """Return True if any pile on the board currently holds cards."""
+        return bool(
+            self.board.stock
+            or self.board.waste
+            or any(self.board.tableau)
+            or any(self.board.foundations.values())
+        )
+
+    def open_new_deal_dialog(self) -> None:
+        """Open the New Deal modal allowing draw-count selection (1, 2, 3)."""
+        if self.auto_completing:
+            return
+        self._pointer_down = False
+        self.dragging = False
+        self.selected = None
+        self.hovered = None
+        self._pressed_ui_btn = None
+        self._pending_draw_count = self.board.draw_count
+
+    def confirm_new_deal_dialog(self) -> None:
+        """Apply chosen draw count from New Deal modal and deal cards."""
+        if self._pending_draw_count is None:
+            return
+        chosen = self._pending_draw_count
+        self._pending_draw_count = None
+        self.board.set_draw_count(chosen)
+        self.start_new_deal()
 
     def _capture_ui_state(self) -> _UiState:
         """Capture current GUI cycle and prompt flags before a move."""
@@ -268,7 +330,13 @@ class SolitaireGUI:
         """Return screen positions of record's cards while applied."""
         kind = record.kind
         if kind == MoveKind.STOCK_DRAW:
-            return [self.waste_pos for _ in record.cards]
+            count = len(record.cards)
+            fan = self.waste_fan_positions()
+            return (
+                fan[-count:]
+                if len(fan) >= count
+                else [self.waste_pos for _ in record.cards]
+            )
         if kind == MoveKind.STOCK_RECYCLE:
             return [self.stock_pos]
         if (
@@ -302,7 +370,7 @@ class SolitaireGUI:
             MoveKind.WASTE_TO_FOUNDATION,
             MoveKind.WASTE_TO_TABLEAU,
         ):
-            return [self.waste_pos]
+            return [self.waste_top_pos]
         if kind == MoveKind.TABLEAU_TO_FOUNDATION:
             return [self.tableau_positions(record.source_col)[-1]]
         if kind == MoveKind.TABLEAU_TO_TABLEAU:
@@ -327,6 +395,7 @@ class SolitaireGUI:
         self.selected = None
         self.hovered = None
         self.show_auto_complete_prompt = False
+        self._pending_draw_count = None
 
         record = self.board.undo_stack[-1]
         starts = self._record_target_positions(record)
@@ -355,12 +424,9 @@ class SolitaireGUI:
                     duration=UNDO_REDO_DURATION,
                 )
         elif record.kind == MoveKind.STOCK_DRAW:
-            if self.board.stock and starts and ends:
+            for card, start, end in zip(record.cards, starts, ends):
                 self.animations.schedule(
-                    self.board.stock[-1],
-                    starts[0],
-                    ends[0],
-                    duration=UNDO_REDO_DURATION,
+                    card, start, end, duration=UNDO_REDO_DURATION
                 )
         else:
             for card, start, end in zip(record.cards, starts, ends):
@@ -405,6 +471,17 @@ class SolitaireGUI:
                     ends[0],
                     duration=UNDO_REDO_DURATION,
                 )
+        elif record.kind == MoveKind.STOCK_DRAW:
+            for idx, (card, start, end) in enumerate(
+                zip(record.cards, starts, ends)
+            ):
+                self.animations.schedule(
+                    card,
+                    start,
+                    end,
+                    duration=UNDO_REDO_DURATION,
+                    delay=idx * STOCK_DRAW_STAGGER,
+                )
         else:
             for card, start, end in zip(record.cards, starts, ends):
                 self.animations.schedule(
@@ -431,6 +508,50 @@ class SolitaireGUI:
             "redo": redo_rect,
             "new_deal": deal_rect,
         }
+
+    def _new_deal_dialog_rects(
+        self,
+    ) -> tuple[
+        pygame.Rect,
+        dict[int, pygame.Rect],
+        pygame.Rect,
+        pygame.Rect | None,
+    ]:
+        """Return (box, draw_option_rects, deal_btn, cancel_btn) rects."""
+        box = pygame.Rect(0, 0, 488, 224)
+        box.center = (self.win_width // 2, self.win_height // 2)
+
+        opt_w = 108
+        opt_h = 34
+        opt_gap = 14
+        total_opt_w = len(VALID_DRAW_COUNTS) * opt_w + (
+            len(VALID_DRAW_COUNTS) - 1
+        ) * opt_gap
+        opt_start_x = box.centerx - total_opt_w // 2
+        opt_y = box.top + 104
+        option_rects: dict[int, pygame.Rect] = {}
+        for idx, count in enumerate(VALID_DRAW_COUNTS):
+            option_rects[count] = pygame.Rect(
+                opt_start_x + idx * (opt_w + opt_gap),
+                opt_y,
+                opt_w,
+                opt_h,
+            )
+
+        btn_y = box.bottom - 58
+        if not self._has_dealt_cards():
+            deal_btn = pygame.Rect(0, 0, 196, 40)
+            deal_btn.topleft = (box.centerx - deal_btn.width // 2, btn_y)
+            return (box, option_rects, deal_btn, None)
+
+        deal_btn = pygame.Rect(0, 0, 176, 40)
+        cancel_btn = pygame.Rect(0, 0, 152, 40)
+        gap = 18
+        total_btn_w = deal_btn.width + gap + cancel_btn.width
+        btn_x = box.centerx - total_btn_w // 2
+        deal_btn.topleft = (btn_x, btn_y)
+        cancel_btn.topleft = (deal_btn.right + gap, btn_y)
+        return (box, option_rects, deal_btn, cancel_btn)
 
     def _end_dialog_rects(
         self,
@@ -508,7 +629,7 @@ class SolitaireGUI:
             zone, col_idx = source
             if zone == "waste":
                 card = self.board.waste[-1]
-                start_pos = self.waste_pos
+                start_pos = self.waste_top_pos
                 moved = self.board.move_waste_to_foundation()
             else:
                 card = self.board.tableau[col_idx][-1]
@@ -516,7 +637,7 @@ class SolitaireGUI:
                 moved = self.board.move_tableau_to_foundation(col_idx)
         else:
             stock_ids = {id(c) for c in self.board.stock}
-            max_steps = len(self.board.stock) + len(self.board.waste) + 2
+            max_steps = 2 * (len(self.board.stock) + len(self.board.waste)) + 4
             steps = 0
             while (
                 not self.board.can_move_waste_to_foundation()
@@ -533,7 +654,9 @@ class SolitaireGUI:
 
             card = self.board.waste[-1]
             start_pos = (
-                self.stock_pos if id(card) in stock_ids else self.waste_pos
+                self.stock_pos
+                if id(card) in stock_ids
+                else self.waste_top_pos
             )
             moved = self.board.move_waste_to_foundation()
 
@@ -607,7 +730,7 @@ class SolitaireGUI:
                         card_index=card_idx,
                     )
 
-        wx, wy = self.waste_pos
+        wx, wy = self.waste_top_pos
         waste_rect = pygame.Rect(wx, wy, CARD_WIDTH, CARD_HEIGHT)
         if self.board.waste and waste_rect.collidepoint(pos):
             return Selection(
@@ -661,16 +784,24 @@ class SolitaireGUI:
             if event.key == pygame.K_ESCAPE:
                 return False
             if event.key == pygame.K_n:
-                self.start_new_deal()
+                if not self.auto_completing:
+                    self.open_new_deal_dialog()
             elif event.key == pygame.K_a:
-                if self.game_result is None and not self.auto_completing:
+                if (
+                    self.game_result is None
+                    and not self.auto_completing
+                    and self._pending_draw_count is None
+                ):
                     self.start_auto_complete()
-            elif (
-                event.key
-                in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
-                and self.show_auto_complete_prompt
+            elif event.key in (
+                pygame.K_RETURN,
+                pygame.K_KP_ENTER,
+                pygame.K_SPACE,
             ):
-                self.start_auto_complete()
+                if self._pending_draw_count is not None:
+                    self.confirm_new_deal_dialog()
+                elif self.show_auto_complete_prompt:
+                    self.start_auto_complete()
             elif event.key == pygame.K_f:
                 self.theme.next_palette()
                 self.renderer.invalidate_faces()
@@ -684,6 +815,51 @@ class SolitaireGUI:
 
         if self.auto_completing:
             self.hovered = None
+            return True
+
+        if self._pending_draw_count is not None:
+            self.hovered = None
+            if event.type == pygame.MOUSEMOTION:
+                self.mouse_pos = event.pos
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                self.mouse_pos = event.pos
+                _, opt_rects, confirm_btn, cancel_btn = (
+                    self._new_deal_dialog_rects()
+                )
+                for count, rect in opt_rects.items():
+                    if rect.collidepoint(event.pos):
+                        self._pressed_ui_btn = f"opt_draw_{count}"
+                        return True
+                if confirm_btn.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_draw_confirm"
+                elif cancel_btn is not None and cancel_btn.collidepoint(
+                    event.pos
+                ):
+                    self._pressed_ui_btn = "modal_draw_cancel"
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.mouse_pos = event.pos
+                _, opt_rects, confirm_btn, cancel_btn = (
+                    self._new_deal_dialog_rects()
+                )
+                pressed = self._pressed_ui_btn
+                self._pressed_ui_btn = None
+                for count, rect in opt_rects.items():
+                    if pressed == f"opt_draw_{count}" and rect.collidepoint(
+                        event.pos
+                    ):
+                        self._pending_draw_count = count
+                        return True
+                if (
+                    pressed == "modal_draw_confirm"
+                    and confirm_btn.collidepoint(event.pos)
+                ):
+                    self.confirm_new_deal_dialog()
+                elif (
+                    pressed == "modal_draw_cancel"
+                    and cancel_btn is not None
+                    and cancel_btn.collidepoint(event.pos)
+                ):
+                    self._pending_draw_count = None
             return True
 
         if self.game_result is not None:
@@ -732,7 +908,7 @@ class SolitaireGUI:
                 elif pressed == "modal_deal" and modal_deal.collidepoint(
                     event.pos
                 ):
-                    self.start_new_deal()
+                    self.open_new_deal_dialog()
                 elif pressed == "bar_undo" and bar_btns["undo"].collidepoint(
                     event.pos
                 ):
@@ -740,7 +916,7 @@ class SolitaireGUI:
                 elif pressed == "bar_deal" and bar_btns[
                     "new_deal"
                 ].collidepoint(event.pos):
-                    self.start_new_deal()
+                    self.open_new_deal_dialog()
             return True
 
         if self.show_auto_complete_prompt:
@@ -770,7 +946,7 @@ class SolitaireGUI:
                     elif pressed == "bar_deal" and bar_btns[
                         "new_deal"
                     ].collidepoint(event.pos):
-                        self.start_new_deal()
+                        self.open_new_deal_dialog()
                 elif self._pointer_down:
                     _, confirm_btn, manual_btn = (
                         self._auto_complete_dialog_rects()
@@ -842,7 +1018,7 @@ class SolitaireGUI:
                 elif pressed == "bar_deal" and bar_btns[
                     "new_deal"
                 ].collidepoint(event.pos):
-                    self.start_new_deal()
+                    self.open_new_deal_dialog()
                 if (
                     self.game_result is None
                     and not self.animations.is_animating
@@ -893,15 +1069,20 @@ class SolitaireGUI:
                 self._unseen_stock_cards = max(
                     0, self._unseen_stock_cards - len(drawn)
                 )
-                for card in drawn:
+                targets = self.waste_fan_positions()[-len(drawn):]
+                for idx, (card, end_pos) in enumerate(zip(drawn, targets)):
                     self.animations.schedule(
-                        card, start, self.waste_pos, duration=0.18
+                        card,
+                        start,
+                        end_pos,
+                        duration=0.18,
+                        delay=idx * STOCK_DRAW_STAGGER,
                     )
             elif self._unseen_stock_cards == 0 and self.board.is_lost():
                 self._loss_suppressed = False
                 self._stock_exhausted = True
             else:
-                start = self.waste_pos
+                start = self.waste_top_pos
                 self.board.draw_from_stock()
                 if self.board.stock:
                     self.animations.schedule(
@@ -1130,9 +1311,14 @@ class SolitaireGUI:
         self._draw_highlights()
         self._draw_dragged_cards()
         self.animations.draw(self.renderer, self.screen)
-        if self.show_auto_complete_prompt and not self.animations.is_animating:
+        if self._pending_draw_count is not None:
+            self._draw_new_deal_popup()
+        elif (
+            self.show_auto_complete_prompt
+            and not self.animations.is_animating
+        ):
             self._draw_auto_complete_popup()
-        if self.game_result is not None and not self.animations.is_animating:
+        elif self.game_result is not None and not self.animations.is_animating:
             self._draw_end_overlay()
         self._draw_hud()
 
@@ -1153,11 +1339,26 @@ class SolitaireGUI:
 
         wx, wy = self.waste_pos
         self.renderer.draw_empty_slot(self.screen, (wx, wy))
-        visible_waste = [
-            c for c in self.board.waste if id(c) not in hidden_ids
-        ]
-        if visible_waste:
-            self.renderer.draw_card(self.screen, visible_waste[-1], (wx, wy))
+        if self.board.waste:
+            fan_limit = self.board.draw_count
+            fan_cards = self.board.waste[-fan_limit:]
+            if all(id(c) in hidden_ids for c in fan_cards):
+                older = self.board.waste[: -len(fan_cards)]
+                prev_fan = older[-fan_limit:]
+                for idx, card in enumerate(prev_fan):
+                    if id(card) not in hidden_ids:
+                        self.renderer.draw_card(
+                            self.screen,
+                            card,
+                            (wx + idx * WASTE_FAN_OFFSET, wy),
+                        )
+            for idx, card in enumerate(fan_cards):
+                if id(card) not in hidden_ids:
+                    self.renderer.draw_card(
+                        self.screen,
+                        card,
+                        (wx + idx * WASTE_FAN_OFFSET, wy),
+                    )
 
         for suit in Suit:
             fx, fy = self.foundation_pos(suit)
@@ -1192,6 +1393,7 @@ class SolitaireGUI:
             or self.hovered is None
             or self.game_result is not None
             or self.show_auto_complete_prompt
+            or self._pending_draw_count is not None
             or self.auto_completing
         ):
             return
@@ -1510,8 +1712,86 @@ class SolitaireGUI:
             primary=is_win,
         )
 
+    def _draw_new_deal_popup(self) -> None:
+        """Render the New Deal modal with Draw 1 / Draw 2 / Draw 3 selector."""
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
+        )
+        veil.fill((0, 0, 0, 130))
+        self.screen.blit(veil, (0, 0))
+
+        box, opt_rects, deal_btn, cancel_btn = self._new_deal_dialog_rects()
+        gold = (245, 200, 75)
+
+        shadow = pygame.Surface(
+            (box.width + 16, box.height + 16), pygame.SRCALPHA
+        )
+        pygame.draw.rect(
+            shadow,
+            (0, 0, 0, 145),
+            shadow.get_rect(),
+            border_radius=CARD_RADIUS + 8,
+        )
+        self.screen.blit(shadow, (box.x - 8, box.y + 4))
+
+        pygame.draw.rect(
+            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
+        )
+        pygame.draw.rect(
+            self.screen, gold, box, width=2, border_radius=CARD_RADIUS + 4
+        )
+        pygame.draw.rect(
+            self.screen,
+            (136, 114, 68),
+            box.inflate(-12, -12),
+            width=1,
+            border_radius=CARD_RADIUS,
+        )
+
+        if self._popup_title_font and self._banner_sub_font:
+            title = self._popup_title_font.render("NEW DEAL", True, gold)
+            sub = self._banner_sub_font.render(
+                "Choose how many cards to draw from stock:",
+                True,
+                (226, 230, 238),
+            )
+            self.screen.blit(
+                title, (box.centerx - title.get_width() // 2, box.top + 22)
+            )
+            self.screen.blit(
+                sub, (box.centerx - sub.get_width() // 2, box.top + 64)
+            )
+
+        for count, rect in opt_rects.items():
+            is_selected = count == self._pending_draw_count
+            self._draw_action_button(
+                rect,
+                f"Draw {count}",
+                enabled=True,
+                hovered=rect.collidepoint(self.mouse_pos),
+                pressed=self._pressed_ui_btn == f"opt_draw_{count}",
+                primary=is_selected,
+            )
+
+        self._draw_action_button(
+            deal_btn,
+            "Deal Cards",
+            enabled=True,
+            hovered=deal_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "modal_draw_confirm",
+            primary=True,
+        )
+        if cancel_btn is not None:
+            self._draw_action_button(
+                cancel_btn,
+                "Cancel",
+                enabled=True,
+                hovered=cancel_btn.collidepoint(self.mouse_pos),
+                pressed=self._pressed_ui_btn == "modal_draw_cancel",
+            )
+
     def _draw_hud(self) -> None:
-        """Draw the bottom control bar with Undo/Redo buttons and theme HUD."""
+        """Draw the bottom control bar with action buttons and theme HUD."""
         bar_y = self.win_height - BOTTOM_BAR_HEIGHT
         bar = pygame.Surface(
             (self.win_width, BOTTOM_BAR_HEIGHT), pygame.SRCALPHA
@@ -1523,9 +1803,10 @@ class SolitaireGUI:
         self.screen.blit(bar, (0, bar_y))
 
         btns = self._bottom_bar_rects()
-        undo_ok = self.can_undo_ui
+        modal_open = self._pending_draw_count is not None
+        undo_ok = self.can_undo_ui and not modal_open
         redo_ok = self.can_redo_ui
-        deal_ok = not self.auto_completing
+        deal_ok = not self.auto_completing and not modal_open
 
         self._draw_action_button(
             btns["undo"],
@@ -1557,11 +1838,13 @@ class SolitaireGUI:
                 self.board.can_auto_complete()
                 and not self.auto_completing
                 and self.game_result is None
+                and not modal_open
             )
             else ""
         )
         info = (
             f"{auto_hint}"
+            f"Draw {self.board.draw_count}   •   "
             f"[F] {self.theme.palette.name}   •   "
             f"[B] {self.theme.card_back_label}   •   "
             f"[G] {self.theme.background_label}"
@@ -1578,7 +1861,10 @@ class SolitaireGUI:
 
     def run(self, seed: int | None = None) -> None:
         """Start the main 60 FPS game loop."""
-        self.start_new_deal(seed=seed)
+        if seed is not None:
+            self.start_new_deal(seed=seed)
+        else:
+            self.open_new_deal_dialog()
         running = True
         while running:
             dt = self.clock.tick(FPS) / 1000.0
