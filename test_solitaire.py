@@ -1,4 +1,4 @@
-"""Unit tests and console check for Phases 1, 2, and 3 of Solitaire."""
+"""Unit tests and console check for Phases 1 through 4 of Solitaire."""
 
 import os
 import unittest
@@ -6,7 +6,7 @@ import unittest
 import pygame
 
 from animation import AnimationManager
-from board import TABLEAU_COLUMNS, Board
+from board import TABLEAU_COLUMNS, Board, MoveKind
 from card import Card, Color, Rank, Suit
 from deck import Deck
 from gui import SolitaireGUI
@@ -591,6 +591,217 @@ class TestPhase3MovesAndEndgame(unittest.TestCase):
         # Waste J♦ is tied at lowest rank (11), so Jacks move before Queens
         first_src = board.next_auto_complete_source()
         self.assertEqual(first_src, ("waste", -1))
+
+
+class TestPhase4UndoRedo(unittest.TestCase):
+    """Verify Board undo/redo deltas and GUI mouse-driven Undo/Redo buttons."""
+
+    @staticmethod
+    def _click(gui: SolitaireGUI, pos: tuple[int, int]) -> None:
+        """Simulate a full left-mouse button press and release at pos."""
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": pos}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": pos}
+            )
+        )
+
+    def test_undo_and_redo_all_move_types(self) -> None:
+        """All 7 move categories revert and reapply piles and face_up flags."""
+        board = Board()
+        ace_h = Card(Suit.HEARTS, Rank.ACE, face_up=False)
+        six_s = Card(Suit.SPADES, Rank.SIX, face_up=False)
+        board.stock = [six_s, ace_h]
+
+        hidden_k = Card(Suit.CLUBS, Rank.KING, face_up=False)
+        seven_d = Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)
+        board.tableau[0] = [hidden_k, seven_d]
+        board.tableau[1] = [
+            Card(Suit.HEARTS, Rank.NINE, face_up=False),
+            Card(Suit.CLUBS, Rank.EIGHT, face_up=True),
+        ]
+
+        # 1 & 2: Stock draw twice, then recycle waste back into stock
+        board.draw_from_stock()
+        board.draw_from_stock()
+        self.assertEqual(board.waste, [ace_h, six_s])
+        board.draw_from_stock()
+        self.assertEqual(board.undo_stack[-1].kind, MoveKind.STOCK_RECYCLE)
+
+        # Undo recycle -> restores waste face-up in exact order
+        board.undo()
+        self.assertEqual(board.stock, [])
+        self.assertEqual(board.waste, [ace_h, six_s])
+        self.assertTrue(all(c.face_up for c in board.waste))
+
+        # Redo recycle, then undo recycle + undo second draw -> waste=[ace_h]
+        board.redo()
+        self.assertEqual(board.stock, [six_s, ace_h])
+        board.undo()
+        board.undo()
+        self.assertEqual(board.stock, [six_s])
+        self.assertFalse(six_s.face_up)
+        self.assertEqual(board.waste, [ace_h])
+
+        # 3: Waste to foundation (A♥), then undo & redo
+        self.assertTrue(board.move_waste_to_foundation())
+        board.undo()
+        self.assertEqual(board.waste, [ace_h])
+        self.assertEqual(board.foundations[Suit.HEARTS], [])
+        board.redo()
+        self.assertEqual(board.foundations[Suit.HEARTS], [ace_h])
+
+        # 4: Draw 6♠ and move waste -> tableau[0] onto 7♦
+        board.draw_from_stock()
+        self.assertTrue(board.move_waste_to_tableau(0))
+        board.undo()
+        self.assertEqual(board.waste, [six_s])
+        self.assertEqual(board.tableau[0], [hidden_k, seven_d])
+        board.redo()
+
+        # 5: Move sub-stack [7♦, 6♠] from col 0 -> col 1 onto 8♣ (flips K♣)
+        self.assertTrue(board.move_tableau_to_tableau(0, 1, 1))
+        self.assertTrue(hidden_k.face_up)
+        board.undo()
+        self.assertFalse(hidden_k.face_up)
+        self.assertEqual(board.tableau[0], [hidden_k, seven_d, six_s])
+        self.assertEqual(len(board.tableau[1]), 2)
+        board.redo()
+        self.assertTrue(hidden_k.face_up)
+
+        # 6 & 7: Tableau -> foundation and foundation -> tableau
+        two_h = Card(Suit.HEARTS, Rank.TWO, face_up=True)
+        hidden_q = Card(Suit.SPADES, Rank.QUEEN, face_up=False)
+        board.tableau[2] = [hidden_q, two_h]
+        board.tableau[3] = [Card(Suit.CLUBS, Rank.THREE, face_up=True)]
+
+        self.assertTrue(board.move_tableau_to_foundation(2))
+        self.assertTrue(hidden_q.face_up)
+        board.undo()
+        self.assertFalse(hidden_q.face_up)
+        self.assertEqual(board.tableau[2], [hidden_q, two_h])
+        board.redo()
+
+        self.assertTrue(board.move_foundation_to_tableau(Suit.HEARTS, 3))
+        board.undo()
+        self.assertEqual(board.foundations[Suit.HEARTS][-1], two_h)
+        self.assertEqual(len(board.tableau[3]), 1)
+        board.redo()
+        self.assertEqual(board.tableau[3][-1], two_h)
+
+    def test_new_move_clears_redo_and_deal_clears_history(self) -> None:
+        """Branching with a new move clears redo; new deal clears all."""
+        board = Board()
+        board.stock = [
+            Card(Suit.CLUBS, Rank.FIVE, face_up=False),
+            Card(Suit.HEARTS, Rank.ACE, face_up=False),
+        ]
+        board.draw_from_stock()
+        board.undo()
+        self.assertTrue(board.can_redo())
+
+        board.draw_from_stock()
+        self.assertFalse(board.can_redo())
+        self.assertTrue(board.can_undo())
+
+        board.deal_new_game(seed=42)
+        self.assertFalse(board.can_undo())
+        self.assertFalse(board.can_redo())
+
+    def test_gui_bottom_bar_undo_redo_and_new_deal_buttons(self) -> None:
+        """Bottom bar buttons execute Undo, Redo, and New Deal via mouse."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=42)
+        gui.animations.update(2.0)
+
+        btns = gui._bottom_bar_rects()
+        self.assertFalse(gui.can_undo_ui)
+        self.assertFalse(gui.can_redo_ui)
+
+        # Drag C1 [9♥] onto C5 [10♣], exposing hidden card in C1
+        c1_x, c1_y = gui.tableau_positions(1)[-1]
+        c5_x, c5_y = gui.tableau_positions(5)[-1]
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                {"button": 1, "pos": (c1_x + 20, c1_y + 20)},
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEMOTION, {"pos": (c5_x + 20, c5_y + 20)}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP,
+                {"button": 1, "pos": (c5_x + 20, c5_y + 20)},
+            )
+        )
+        gui.animations.update(1.0)
+        self.assertTrue(gui.board.tableau[1][0].face_up)
+        self.assertTrue(gui.can_undo_ui)
+
+        # Click bottom Undo button -> re-hides C1[0] and schedules reverse anim
+        self._click(gui, btns["undo"].center)
+        self.assertTrue(gui.animations.is_animating)
+        self.assertEqual(len(gui.board.tableau[1]), 2)
+        self.assertFalse(gui.board.tableau[1][0].face_up)
+        self.assertTrue(gui.can_redo_ui)
+        gui.draw()
+        gui.animations.update(1.0)
+
+        # Click bottom Redo button -> reapplies move and flips C1[0] face-up
+        self._click(gui, btns["redo"].center)
+        self.assertTrue(gui.animations.is_animating)
+        self.assertEqual(len(gui.board.tableau[1]), 1)
+        self.assertTrue(gui.board.tableau[1][0].face_up)
+        gui.animations.update(1.0)
+
+        # Click bottom New Deal button -> fresh deal clears undo/redo
+        self._click(gui, btns["new_deal"].center)
+        self.assertFalse(gui.board.can_undo())
+        self.assertFalse(gui.board.can_redo())
+
+    def test_gui_loss_modal_undo_allows_chained_rollback(self) -> None:
+        """Loss modal Undo closes banner and permits multiple chained Undos."""
+        board = Board()
+        board.tableau[0] = [Card(Suit.HEARTS, Rank.SEVEN, face_up=True)]
+        board.tableau[1] = [Card(Suit.DIAMONDS, Rank.SEVEN, face_up=True)]
+        board.tableau[2] = [Card(Suit.SPADES, Rank.SIX, face_up=True)]
+
+        gui = SolitaireGUI(board=board)
+        # Move 1: click C2 [6♠] -> onto C0 [7♥] (frees col 2, still deadlocked
+        # once done because no Kings exist, and stock/waste are empty!)
+        c2_x, c2_y = gui.tableau_positions(2)[0]
+        self._click(gui, (c2_x + 15, c2_y + 15))
+        gui.animations.update(1.0)
+        self.assertEqual(gui.game_result, "loss")
+        gui.draw()
+
+        # Click Undo directly on the Loss modal -> closes modal and rolls back
+        _, modal_undo, _ = gui._end_dialog_rects()
+        assert modal_undo is not None
+        self._click(gui, modal_undo.center)
+        gui.animations.update(1.0)
+        self.assertIsNone(gui.game_result)
+        self.assertEqual(len(gui.board.tableau[2]), 1)
+
+        # Redo from bottom bar re-applies the move and triggers Loss modal
+        btns = gui._bottom_bar_rects()
+        self._click(gui, btns["redo"].center)
+        gui.animations.update(1.0)
+        self.assertEqual(gui.game_result, "loss")
+
+        # Click New Deal on the Loss modal -> deals fresh 52-card game
+        _, _, modal_deal = gui._end_dialog_rects()
+        self._click(gui, modal_deal.center)
+        self.assertIsNone(gui.game_result)
+        self.assertEqual(len(gui.board.stock), 24)
 
 
 if __name__ == "__main__":

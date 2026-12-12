@@ -1,4 +1,7 @@
-"""Solitaire board state, move execution, auto-move, and end-game detection."""
+"""Solitaire board state, move execution, undo/redo, and end-game checks."""
+
+from dataclasses import dataclass
+from enum import Enum
 
 from card import Card, Rank, Suit
 from deck import Deck
@@ -12,6 +15,31 @@ TABLEAU_COLUMNS = 7
 CARDS_PER_SUIT = 13
 
 
+class MoveKind(Enum):
+    """Atomic board move categories tracked for undo and redo."""
+
+    STOCK_DRAW = "stock_draw"
+    STOCK_RECYCLE = "stock_recycle"
+    WASTE_TO_FOUNDATION = "waste_to_foundation"
+    WASTE_TO_TABLEAU = "waste_to_tableau"
+    TABLEAU_TO_FOUNDATION = "tableau_to_foundation"
+    TABLEAU_TO_TABLEAU = "tableau_to_tableau"
+    FOUNDATION_TO_TABLEAU = "foundation_to_tableau"
+
+
+@dataclass(frozen=True)
+class MoveRecord:
+    """Immutable delta describing one executed board move."""
+
+    kind: MoveKind
+    cards: tuple[Card, ...] = ()
+    source_col: int = -1
+    target_col: int = -1
+    source_suit: Suit | None = None
+    target_suit: Suit | None = None
+    flipped_source_top: bool = False
+
+
 class Board:
     """Logical representation of the Klondike Solitaire table."""
 
@@ -20,15 +48,19 @@ class Board:
         self.waste: list[Card] = []
         self.foundations: dict[Suit, list[Card]] = {suit: [] for suit in Suit}
         self.tableau: list[list[Card]] = [[] for _ in range(TABLEAU_COLUMNS)]
+        self.undo_stack: list[MoveRecord] = []
+        self.redo_stack: list[MoveRecord] = []
 
     def reset(self) -> None:
-        """Clear all piles on the board."""
+        """Clear all piles and move history stacks on the board."""
         self.stock.clear()
         self.waste.clear()
         for pile in self.foundations.values():
             pile.clear()
         for column in self.tableau:
             column.clear()
+        self.undo_stack.clear()
+        self.redo_stack.clear()
 
     def deal_new_game(self, seed: int | None = None) -> None:
         """Initialize a shuffled 52-card deck and deal cards onto the board."""
@@ -127,7 +159,20 @@ class Board:
             return False
         return can_move_to_tableau([pile[-1]], self.tableau[target_col])
 
-    # --- Move Execution ---
+    # --- Move Execution & Undo/Redo ---
+
+    def _record_move(self, record: MoveRecord) -> None:
+        """Push a new move onto undo history and clear redo history."""
+        self.undo_stack.append(record)
+        self.redo_stack.clear()
+
+    def can_undo(self) -> bool:
+        """Return True if at least one move can be undone."""
+        return bool(self.undo_stack)
+
+    def can_redo(self) -> bool:
+        """Return True if at least one undone move can be reapplied."""
+        return bool(self.redo_stack)
 
     def draw_from_stock(self) -> list[Card]:
         """Draw one card from stock to waste, or recycle waste into stock."""
@@ -138,12 +183,20 @@ class Board:
             card = self.stock.pop()
             card.face_up = True
             self.waste.append(card)
+            self._record_move(
+                MoveRecord(kind=MoveKind.STOCK_DRAW, cards=(card,))
+            )
             return [card]
 
+        recycled: list[Card] = []
         while self.waste:
             card = self.waste.pop()
             card.face_up = False
             self.stock.append(card)
+            recycled.append(card)
+        self._record_move(
+            MoveRecord(kind=MoveKind.STOCK_RECYCLE, cards=tuple(recycled))
+        )
         return []
 
     def move_waste_to_foundation(
@@ -156,6 +209,13 @@ class Board:
         card = self.waste.pop()
         suit = target_suit if target_suit is not None else card.suit
         self.foundations[suit].append(card)
+        self._record_move(
+            MoveRecord(
+                kind=MoveKind.WASTE_TO_FOUNDATION,
+                cards=(card,),
+                target_suit=suit,
+            )
+        )
         return True
 
     def move_waste_to_tableau(self, target_col: int) -> bool:
@@ -164,6 +224,13 @@ class Board:
             return False
         card = self.waste.pop()
         self.tableau[target_col].append(card)
+        self._record_move(
+            MoveRecord(
+                kind=MoveKind.WASTE_TO_TABLEAU,
+                cards=(card,),
+                target_col=target_col,
+            )
+        )
         return True
 
     def move_tableau_to_foundation(
@@ -177,7 +244,16 @@ class Board:
         card = self.tableau[source_col].pop()
         suit = target_suit if target_suit is not None else card.suit
         self.foundations[suit].append(card)
-        self._reveal_tableau_top(source_col)
+        flipped = self._reveal_tableau_top(source_col)
+        self._record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_FOUNDATION,
+                cards=(card,),
+                source_col=source_col,
+                target_suit=suit,
+                flipped_source_top=flipped,
+            )
+        )
         return True
 
     def move_tableau_to_tableau(
@@ -194,7 +270,16 @@ class Board:
         moving_cards = self.tableau[source_col][start_index:]
         del self.tableau[source_col][start_index:]
         self.tableau[target_col].extend(moving_cards)
-        self._reveal_tableau_top(source_col)
+        flipped = self._reveal_tableau_top(source_col)
+        self._record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_TABLEAU,
+                cards=tuple(moving_cards),
+                source_col=source_col,
+                target_col=target_col,
+                flipped_source_top=flipped,
+            )
+        )
         return True
 
     def move_foundation_to_tableau(
@@ -207,7 +292,119 @@ class Board:
             return False
         card = self.foundations[source_suit].pop()
         self.tableau[target_col].append(card)
+        self._record_move(
+            MoveRecord(
+                kind=MoveKind.FOUNDATION_TO_TABLEAU,
+                cards=(card,),
+                source_suit=source_suit,
+                target_col=target_col,
+            )
+        )
         return True
+
+    def undo(self) -> MoveRecord | None:
+        """Revert the most recent move and push it onto redo_stack."""
+        if not self.undo_stack:
+            return None
+
+        record = self.undo_stack.pop()
+        kind = record.kind
+
+        if kind == MoveKind.STOCK_DRAW:
+            for _ in range(len(record.cards)):
+                card = self.waste.pop()
+                card.face_up = False
+                self.stock.append(card)
+        elif kind == MoveKind.STOCK_RECYCLE:
+            for _ in range(len(record.cards)):
+                card = self.stock.pop()
+                card.face_up = True
+                self.waste.append(card)
+        elif (
+            kind == MoveKind.WASTE_TO_FOUNDATION
+            and record.target_suit is not None
+        ):
+            card = self.foundations[record.target_suit].pop()
+            self.waste.append(card)
+        elif kind == MoveKind.WASTE_TO_TABLEAU:
+            card = self.tableau[record.target_col].pop()
+            self.waste.append(card)
+        elif (
+            kind == MoveKind.TABLEAU_TO_FOUNDATION
+            and record.target_suit is not None
+        ):
+            if record.flipped_source_top:
+                self.tableau[record.source_col][-1].face_up = False
+            card = self.foundations[record.target_suit].pop()
+            self.tableau[record.source_col].append(card)
+        elif kind == MoveKind.TABLEAU_TO_TABLEAU:
+            if record.flipped_source_top:
+                self.tableau[record.source_col][-1].face_up = False
+            count = len(record.cards)
+            moved = self.tableau[record.target_col][-count:]
+            del self.tableau[record.target_col][-count:]
+            self.tableau[record.source_col].extend(moved)
+        elif (
+            kind == MoveKind.FOUNDATION_TO_TABLEAU
+            and record.source_suit is not None
+        ):
+            card = self.tableau[record.target_col].pop()
+            self.foundations[record.source_suit].append(card)
+
+        self.redo_stack.append(record)
+        return record
+
+    def redo(self) -> MoveRecord | None:
+        """Reapply the most recently undone move and return its record."""
+        if not self.redo_stack:
+            return None
+
+        record = self.redo_stack.pop()
+        kind = record.kind
+
+        if kind == MoveKind.STOCK_DRAW:
+            for _ in range(len(record.cards)):
+                card = self.stock.pop()
+                card.face_up = True
+                self.waste.append(card)
+        elif kind == MoveKind.STOCK_RECYCLE:
+            for _ in range(len(record.cards)):
+                card = self.waste.pop()
+                card.face_up = False
+                self.stock.append(card)
+        elif (
+            kind == MoveKind.WASTE_TO_FOUNDATION
+            and record.target_suit is not None
+        ):
+            card = self.waste.pop()
+            self.foundations[record.target_suit].append(card)
+        elif kind == MoveKind.WASTE_TO_TABLEAU:
+            card = self.waste.pop()
+            self.tableau[record.target_col].append(card)
+        elif (
+            kind == MoveKind.TABLEAU_TO_FOUNDATION
+            and record.target_suit is not None
+        ):
+            card = self.tableau[record.source_col].pop()
+            self.foundations[record.target_suit].append(card)
+            if record.flipped_source_top:
+                self.tableau[record.source_col][-1].face_up = True
+        elif kind == MoveKind.TABLEAU_TO_TABLEAU:
+            count = len(record.cards)
+            moved = self.tableau[record.source_col][-count:]
+            del self.tableau[record.source_col][-count:]
+            self.tableau[record.target_col].extend(moved)
+            if record.flipped_source_top:
+                self.tableau[record.source_col][-1].face_up = True
+        elif (
+            kind == MoveKind.FOUNDATION_TO_TABLEAU
+            and record.source_suit is not None
+        ):
+            card = self.foundations[record.source_suit].pop()
+            self.tableau[record.target_col].append(card)
+
+        self.undo_stack.append(record)
+        return record
 
     # --- Auto-Move Target Resolution ---
 
