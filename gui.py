@@ -20,16 +20,14 @@ from theme import (
     CARD_HEIGHT,
     CARD_RADIUS,
     CARD_WIDTH,
-    COL_GAP,
     FACE_DOWN_OFFSET,
     FACE_UP_OFFSET,
     FPS,
-    GRID_WIDTH,
+    MAX_COL_GAP,
+    MIN_COL_GAP,
     MIN_FACE_DOWN_OFFSET,
     MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH,
-    TABLEAU_TOP,
-    TOP_MARGIN,
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
     ThemeManager,
@@ -42,7 +40,7 @@ AUTO_COMPLETE_ARC = 28.0
 FOUNDATION_PULSE_TIME = 0.22
 BOTTOM_BAR_HEIGHT = 48
 UNDO_REDO_DURATION = 0.16
-WASTE_FAN_OFFSET = 38
+WASTE_FAN_OFFSET = 36
 STOCK_DRAW_STAGGER = 0.035
 
 
@@ -118,20 +116,44 @@ class SolitaireGUI:
         self._reset_stock_cycle()
         self._refresh_game_result()
 
+    def _grid_metrics(self) -> tuple[int, float]:
+        """Return (left_margin, col_gap) safely inside all table frames."""
+        side_pad = max(76, int(round(self.win_width * 0.105)))
+        usable_w = max(
+            7 * CARD_WIDTH + 6 * MIN_COL_GAP,
+            self.win_width - 2 * side_pad,
+        )
+        raw_gap = (usable_w - 7 * CARD_WIDTH) / 6.0
+        col_gap = min(max(raw_gap, float(MIN_COL_GAP)), float(MAX_COL_GAP))
+        total_w = int(round(7 * CARD_WIDTH + 6 * col_gap))
+        left_margin = max(24, (self.win_width - total_w) // 2)
+        return (left_margin, col_gap)
+
     def col_x(self, col_index: int) -> int:
         """Return the screen x-coordinate for grid column col_index (0..6)."""
-        left_margin = max(24, (self.win_width - GRID_WIDTH) // 2)
-        return left_margin + col_index * (CARD_WIDTH + COL_GAP)
+        left_margin, col_gap = self._grid_metrics()
+        return int(round(left_margin + col_index * (CARD_WIDTH + col_gap)))
+
+    @property
+    def top_margin(self) -> int:
+        """Return vertical top margin clear of wood rails and gold trims."""
+        return max(74, int(round(self.win_height * 0.122)))
+
+    @property
+    def tableau_top(self) -> int:
+        """Return vertical y-coordinate where the seven tableau piles start."""
+        row_gap = max(26, int(round(self.win_height * 0.042)))
+        return self.top_margin + CARD_HEIGHT + row_gap
 
     @property
     def stock_pos(self) -> tuple[int, int]:
         """Return the top-left screen position of the stock pile."""
-        return (self.col_x(0), TOP_MARGIN)
+        return (self.col_x(0), self.top_margin)
 
     @property
     def waste_pos(self) -> tuple[int, int]:
         """Return the base top-left screen position of the waste slot."""
-        return (self.col_x(1), TOP_MARGIN)
+        return (self.col_x(1), self.top_margin)
 
     def waste_fan_positions(self) -> list[tuple[int, int]]:
         """Return screen positions for visible fanned waste cards."""
@@ -152,7 +174,7 @@ class SolitaireGUI:
     def foundation_pos(self, suit: Suit) -> tuple[int, int]:
         """Return the top-left screen position for suit's foundation slot."""
         suit_index = list(Suit).index(suit)
-        return (self.col_x(3 + suit_index), TOP_MARGIN)
+        return (self.col_x(3 + suit_index), self.top_margin)
 
     def tableau_positions(self, col_index: int) -> list[tuple[int, int]]:
         """Compute vertical card positions for tableau column col_index."""
@@ -161,16 +183,18 @@ class SolitaireGUI:
             return []
 
         x = self.col_x(col_index)
+        tab_top = self.tableau_top
         upper = column[:-1]
         down_count = sum(1 for card in upper if not card.face_up)
         up_count = len(upper) - down_count
 
+        bottom_reserve = max(
+            BOTTOM_BAR_HEIGHT + 18,
+            int(round(self.win_height * 0.095)),
+        )
         max_span = max(
             80,
-            self.win_height
-            - TABLEAU_TOP
-            - CARD_HEIGHT
-            - (BOTTOM_BAR_HEIGHT + 12),
+            self.win_height - tab_top - CARD_HEIGHT - bottom_reserve,
         )
         down_step = float(FACE_DOWN_OFFSET)
         up_step = float(FACE_UP_OFFSET)
@@ -186,8 +210,8 @@ class SolitaireGUI:
             down_step *= scale
             up_step *= scale
 
-        positions: list[tuple[int, int]] = [(x, TABLEAU_TOP)]
-        current_y = float(TABLEAU_TOP)
+        positions: list[tuple[int, int]] = [(x, tab_top)]
+        current_y = float(tab_top)
         for card in upper:
             current_y += up_step if card.face_up else down_step
             positions.append((x, int(round(current_y))))
@@ -1189,16 +1213,17 @@ class SolitaireGUI:
                 if area > 0:
                     candidates.append((area, "foundation", suit))
 
+        tab_top = self.tableau_top
         for col in range(TABLEAU_COLUMNS):
             positions = self.tableau_positions(col)
             cx = self.col_x(col)
             bottom_y = (
                 positions[-1][1] + CARD_HEIGHT + 36
                 if positions
-                else TABLEAU_TOP + CARD_HEIGHT + 36
+                else tab_top + CARD_HEIGHT + 36
             )
             col_rect = pygame.Rect(
-                cx, TABLEAU_TOP, CARD_WIDTH, bottom_y - TABLEAU_TOP
+                cx, tab_top, CARD_WIDTH, bottom_y - tab_top
             )
             clipped = drop_rect.clip(col_rect)
             area = clipped.width * clipped.height
@@ -1376,9 +1401,10 @@ class SolitaireGUI:
 
     def _draw_tableau(self, hidden_ids: set[int]) -> None:
         """Render all seven tableau columns."""
+        tab_top = self.tableau_top
         for col_idx in range(TABLEAU_COLUMNS):
             x = self.col_x(col_idx)
-            self.renderer.draw_empty_slot(self.screen, (x, TABLEAU_TOP))
+            self.renderer.draw_empty_slot(self.screen, (x, tab_top))
             column = self.board.tableau[col_idx]
             positions = self.tableau_positions(col_idx)
             for card, pos in zip(column, positions):
