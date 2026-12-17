@@ -16,7 +16,7 @@ from board import (
 from card import Card, Suit
 from card_renderer import CardRenderer
 from rules import is_valid_tableau_sequence
-from scoring import GameTimer, ScoreTracker
+from scoring import GameSession, GameTimer, ScoreTracker
 from theme import (
     CARD_HEIGHT,
     CARD_RADIUS,
@@ -117,8 +117,14 @@ class SolitaireGUI:
         self._loss_suppressed: bool = False
         self._pressed_ui_btn: str | None = None
         self._pending_draw_count: int | None = None
+        self._show_session_modal: bool = False
         self.timer = GameTimer()
         self.scorer = ScoreTracker()
+        self.session = GameSession(self.timer, self.scorer)
+        self.session.current_draw_count = self.board.draw_count
+        self._initial_board_snapshot: Board | None = (
+            self.board._clone() if self._has_dealt_cards() else None
+        )
         self._reset_stock_cycle()
         self._refresh_game_result()
 
@@ -240,11 +246,15 @@ class SolitaireGUI:
         self._loss_suppressed = False
         self._pressed_ui_btn = None
         self._pending_draw_count = None
-        self.timer.reset()
-        self.scorer.reset()
+        self._show_session_modal = False
+        self._initial_board_snapshot = None
+        resolved_seed = self.session.begin_round(
+            seed=seed,
+            draw_count=self.board.draw_count,
+        )
         for suit in Suit:
             self._foundation_pulses[suit] = 0.0
-        self.board.deal_new_game(seed=seed)
+        self.board.deal_new_game(seed=resolved_seed)
         self._reset_stock_cycle()
         self._refresh_game_result()
 
@@ -262,6 +272,41 @@ class SolitaireGUI:
                     delay=order * 0.016,
                 )
                 order += 1
+
+    def restart_current_deal(self) -> bool:
+        """Replay the exact same card layout from scratch in this session."""
+        if self.auto_completing or not self._has_dealt_cards():
+            return False
+        if self.session.current_seed is not None:
+            self.start_new_deal(seed=self.session.current_seed)
+            return True
+        if self._initial_board_snapshot is not None:
+            self.animations.clear()
+            self.selected = None
+            self.hovered = None
+            self._pointer_down = False
+            self.dragging = False
+            self.game_result = None
+            self.show_auto_complete_prompt = False
+            self.auto_complete_dismissed = False
+            self._ui_undo_stack.clear()
+            self._ui_redo_stack.clear()
+            self._loss_suppressed = False
+            self._pressed_ui_btn = None
+            self._pending_draw_count = None
+            self._show_session_modal = False
+            self.session.begin_round(draw_count=self.board.draw_count)
+            self.session.current_seed = None
+            restored = self._initial_board_snapshot._clone()
+            self.board.reset()
+            self.board.stock = restored.stock
+            self.board.waste = restored.waste
+            self.board.foundations = restored.foundations
+            self.board.tableau = restored.tableau
+            self._reset_stock_cycle()
+            self._refresh_game_result()
+            return True
+        return False
 
     def _reset_stock_cycle(self) -> None:
         """Reset unseen stock/waste budget after a productive board move."""
@@ -282,7 +327,7 @@ class SolitaireGUI:
             self.game_result = "win"
             self.show_auto_complete_prompt = False
             self.timer.stop()
-            self.scorer.finalize_win(self.timer.multiplier)
+            self.session.record_win()
         elif (
             not self._loss_suppressed
             and self.board.is_lost()
@@ -314,6 +359,7 @@ class SolitaireGUI:
             and self.game_result is None
             and not self.show_auto_complete_prompt
             and self._pending_draw_count is None
+            and not self._show_session_modal
             and self.board.can_redo()
         )
 
@@ -335,6 +381,7 @@ class SolitaireGUI:
         self.selected = None
         self.hovered = None
         self._pressed_ui_btn = None
+        self._show_session_modal = False
         self._pending_draw_count = self.board.draw_count
 
     def confirm_new_deal_dialog(self) -> None:
@@ -495,6 +542,7 @@ class SolitaireGUI:
         redone = self.board.redo()
         if redone is not None:
             self.scorer.record_redo(redone, self.board.draw_count)
+            self.session.mark_move_made()
             self.timer.start()
 
         if self._ui_redo_stack:
@@ -542,14 +590,50 @@ class SolitaireGUI:
             + (BOTTOM_BAR_HEIGHT - btn_h) // 2
         )
         start_x = self.col_x(0)
-        undo_rect = pygame.Rect(start_x, btn_y, 108, btn_h)
-        redo_rect = pygame.Rect(undo_rect.right + 12, btn_y, 108, btn_h)
-        deal_rect = pygame.Rect(redo_rect.right + 16, btn_y, 116, btn_h)
+        undo_rect = pygame.Rect(start_x, btn_y, 98, btn_h)
+        redo_rect = pygame.Rect(undo_rect.right + 10, btn_y, 98, btn_h)
+        restart_rect = pygame.Rect(redo_rect.right + 12, btn_y, 102, btn_h)
+        deal_rect = pygame.Rect(restart_rect.right + 10, btn_y, 110, btn_h)
         return {
             "undo": undo_rect,
             "redo": redo_rect,
+            "restart": restart_rect,
             "new_deal": deal_rect,
         }
+
+    def _top_bar_pill_rects(self) -> list[pygame.Rect]:
+        """Return the 5 centered top status bar pill rectangles."""
+        pill_w = 162
+        pill_h = 30
+        gap = 14
+        count = 5
+        total_w = count * pill_w + (count - 1) * gap
+        start_x = (self.win_width - total_w) // 2
+        pill_y = (TOP_BAR_HEIGHT - pill_h) // 2
+        return [
+            pygame.Rect(start_x + idx * (pill_w + gap), pill_y, pill_w, pill_h)
+            for idx in range(count)
+        ]
+
+    def _session_pill_rect(self) -> pygame.Rect:
+        """Return the clickable SESSION capsule rectangle in the top bar."""
+        return self._top_bar_pill_rects()[-1]
+
+    def _session_dialog_rects(
+        self,
+    ) -> tuple[pygame.Rect, pygame.Rect, pygame.Rect]:
+        """Return (dialog_box, reset_btn, close_btn) for Session modal."""
+        box = pygame.Rect(0, 0, 492, 296)
+        box.center = (self.win_width // 2, self.win_height // 2)
+        reset_btn = pygame.Rect(0, 0, 168, 40)
+        close_btn = pygame.Rect(0, 0, 152, 40)
+        gap = 18
+        total_w = reset_btn.width + gap + close_btn.width
+        start_x = box.centerx - total_w // 2
+        btn_y = box.bottom - 56
+        reset_btn.topleft = (start_x, btn_y)
+        close_btn.topleft = (reset_btn.right + gap, btn_y)
+        return (box, reset_btn, close_btn)
 
     def _new_deal_dialog_rects(
         self,
@@ -600,22 +684,34 @@ class SolitaireGUI:
     ) -> tuple[pygame.Rect, pygame.Rect | None, pygame.Rect]:
         """Return (dialog_box, undo_button_or_none, new_deal_button) rects."""
         is_win = self.game_result == "win"
-        box = pygame.Rect(0, 0, 476 if is_win else 484, 244 if is_win else 226)
+        box = pygame.Rect(0, 0, 496 if is_win else 520, 268 if is_win else 234)
         box.center = (self.win_width // 2, self.win_height // 2)
         btn_y = box.bottom - 58
         if is_win:
-            deal_btn = pygame.Rect(0, 0, 196, 42)
-            deal_btn.topleft = (box.centerx - deal_btn.width // 2, btn_y)
+            restart_w = 164
+            deal_w = 176
+            gap = 16
+            start_x = box.centerx - (restart_w + gap + deal_w) // 2
+            deal_btn = pygame.Rect(
+                start_x + restart_w + gap, btn_y, deal_w, 42
+            )
             return (box, None, deal_btn)
 
-        undo_btn = pygame.Rect(0, 0, 176, 42)
-        deal_btn = pygame.Rect(0, 0, 176, 42)
-        gap = 18
-        total_w = undo_btn.width + gap + deal_btn.width
+        btn_w = 144
+        gap = 14
+        total_w = 3 * btn_w + 2 * gap
         start_x = box.centerx - total_w // 2
-        undo_btn.topleft = (start_x, btn_y)
-        deal_btn.topleft = (undo_btn.right + gap, btn_y)
+        undo_btn = pygame.Rect(start_x, btn_y, btn_w, 42)
+        deal_btn = pygame.Rect(start_x + 2 * (btn_w + gap), btn_y, btn_w, 42)
         return (box, undo_btn, deal_btn)
+
+    def _end_dialog_restart_rect(self) -> pygame.Rect:
+        """Return the Restart Deal button rectangle on the end-game modal."""
+        box, undo_btn, deal_btn = self._end_dialog_rects()
+        btn_y = box.bottom - 58
+        if undo_btn is None:
+            return pygame.Rect(deal_btn.left - 16 - 164, btn_y, 164, 42)
+        return pygame.Rect(undo_btn.right + 14, btn_y, 144, 42)
 
     def _sync_auto_complete_prompt(self) -> None:
         """Open auto-complete dialog once animations settle if eligible."""
@@ -704,7 +800,10 @@ class SolitaireGUI:
             )
             moved = self.board.move_waste_to_foundation()
 
-        for rec in self.board.undo_stack[prev_depth:]:
+        new_records = self.board.undo_stack[prev_depth:]
+        if new_records:
+            self.session.mark_move_made()
+        for rec in new_records:
             self.scorer.record_move(rec, self.board.draw_count)
 
         if not moved:
@@ -746,6 +845,7 @@ class SolitaireGUI:
         self._sync_auto_complete_prompt()
         modal_paused = (
             self._pending_draw_count is not None
+            or self._show_session_modal
             or self.show_auto_complete_prompt
             or self.auto_completing
             or self.game_result is not None
@@ -843,15 +943,33 @@ class SolitaireGUI:
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
+                if self._show_session_modal:
+                    self._show_session_modal = False
+                    return True
                 return False
             if event.key == pygame.K_n:
                 if not self.auto_completing:
                     self.open_new_deal_dialog()
+            elif event.key == pygame.K_r:
+                if (
+                    not self.auto_completing
+                    and self._pending_draw_count is None
+                    and not self._show_session_modal
+                ):
+                    self.restart_current_deal()
+            elif event.key == pygame.K_s:
+                if (
+                    not self.auto_completing
+                    and self._pending_draw_count is None
+                ):
+                    self._show_session_modal = not self._show_session_modal
+                    self._pressed_ui_btn = None
             elif event.key == pygame.K_a:
                 if (
                     self.game_result is None
                     and not self.auto_completing
                     and self._pending_draw_count is None
+                    and not self._show_session_modal
                 ):
                     self.start_auto_complete()
             elif event.key in (
@@ -861,6 +979,8 @@ class SolitaireGUI:
             ):
                 if self._pending_draw_count is not None:
                     self.confirm_new_deal_dialog()
+                elif self._show_session_modal:
+                    self._show_session_modal = False
                 elif self.show_auto_complete_prompt:
                     self.start_auto_complete()
             elif event.key == pygame.K_f:
@@ -876,6 +996,41 @@ class SolitaireGUI:
 
         if self.auto_completing:
             self.hovered = None
+            return True
+
+        if self._show_session_modal:
+            self.hovered = None
+            if event.type == pygame.MOUSEMOTION:
+                self.mouse_pos = event.pos
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                self.mouse_pos = event.pos
+                _, reset_btn, close_btn = self._session_dialog_rects()
+                if reset_btn.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_session_reset"
+                elif close_btn.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_session_close"
+                elif self._session_pill_rect().collidepoint(event.pos):
+                    self._pressed_ui_btn = "top_session"
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.mouse_pos = event.pos
+                _, reset_btn, close_btn = self._session_dialog_rects()
+                pressed = self._pressed_ui_btn
+                self._pressed_ui_btn = None
+                if (
+                    pressed == "modal_session_reset"
+                    and reset_btn.collidepoint(event.pos)
+                ):
+                    self.session.reset_session()
+                elif (
+                    pressed == "modal_session_close"
+                    and close_btn.collidepoint(event.pos)
+                ):
+                    self._show_session_modal = False
+                elif (
+                    pressed == "top_session"
+                    and self._session_pill_rect().collidepoint(event.pos)
+                ):
+                    self._show_session_modal = False
             return True
 
         if self._pending_draw_count is not None:
@@ -934,13 +1089,18 @@ class SolitaireGUI:
             ):
                 self.mouse_pos = event.pos
                 _, modal_undo, modal_deal = self._end_dialog_rects()
+                modal_restart = self._end_dialog_restart_rect()
                 bar_btns = self._bottom_bar_rects()
-                if (
+                if self._session_pill_rect().collidepoint(event.pos):
+                    self._pressed_ui_btn = "top_session"
+                elif (
                     modal_undo is not None
                     and modal_undo.collidepoint(event.pos)
                     and self.can_undo_ui
                 ):
                     self._pressed_ui_btn = "modal_undo"
+                elif modal_restart.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_restart"
                 elif modal_deal.collidepoint(event.pos):
                     self._pressed_ui_btn = "modal_deal"
                 elif (
@@ -948,6 +1108,8 @@ class SolitaireGUI:
                     and self.can_undo_ui
                 ):
                     self._pressed_ui_btn = "bar_undo"
+                elif bar_btns["restart"].collidepoint(event.pos):
+                    self._pressed_ui_btn = "bar_restart"
                 elif bar_btns["new_deal"].collidepoint(event.pos):
                     self._pressed_ui_btn = "bar_deal"
             elif (
@@ -957,15 +1119,26 @@ class SolitaireGUI:
             ):
                 self.mouse_pos = event.pos
                 _, modal_undo, modal_deal = self._end_dialog_rects()
+                modal_restart = self._end_dialog_restart_rect()
                 bar_btns = self._bottom_bar_rects()
                 pressed = self._pressed_ui_btn
                 self._pressed_ui_btn = None
                 if (
+                    pressed == "top_session"
+                    and self._session_pill_rect().collidepoint(event.pos)
+                ):
+                    self._show_session_modal = True
+                elif (
                     pressed == "modal_undo"
                     and modal_undo is not None
                     and modal_undo.collidepoint(event.pos)
                 ):
                     self.undo_move()
+                elif (
+                    pressed == "modal_restart"
+                    and modal_restart.collidepoint(event.pos)
+                ):
+                    self.restart_current_deal()
                 elif pressed == "modal_deal" and modal_deal.collidepoint(
                     event.pos
                 ):
@@ -974,6 +1147,10 @@ class SolitaireGUI:
                     event.pos
                 ):
                     self.undo_move()
+                elif pressed == "bar_restart" and bar_btns[
+                    "restart"
+                ].collidepoint(event.pos):
+                    self.restart_current_deal()
                 elif pressed == "bar_deal" and bar_btns[
                     "new_deal"
                 ].collidepoint(event.pos):
@@ -986,10 +1163,14 @@ class SolitaireGUI:
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 self.mouse_pos = event.pos
                 bar_btns = self._bottom_bar_rects()
-                if bar_btns["undo"].collidepoint(event.pos):
+                if self._session_pill_rect().collidepoint(event.pos):
+                    self._pressed_ui_btn = "top_session"
+                elif bar_btns["undo"].collidepoint(event.pos):
                     self._pressed_ui_btn = (
                         "bar_undo" if self.can_undo_ui else "bar_noop"
                     )
+                elif bar_btns["restart"].collidepoint(event.pos):
+                    self._pressed_ui_btn = "bar_restart"
                 elif bar_btns["new_deal"].collidepoint(event.pos):
                     self._pressed_ui_btn = "bar_deal"
                 else:
@@ -1000,10 +1181,19 @@ class SolitaireGUI:
                     bar_btns = self._bottom_bar_rects()
                     pressed = self._pressed_ui_btn
                     self._pressed_ui_btn = None
-                    if pressed == "bar_undo" and bar_btns[
+                    if (
+                        pressed == "top_session"
+                        and self._session_pill_rect().collidepoint(event.pos)
+                    ):
+                        self._show_session_modal = True
+                    elif pressed == "bar_undo" and bar_btns[
                         "undo"
                     ].collidepoint(event.pos):
                         self.undo_move()
+                    elif pressed == "bar_restart" and bar_btns[
+                        "restart"
+                    ].collidepoint(event.pos):
+                        self.restart_current_deal()
                     elif pressed == "bar_deal" and bar_btns[
                         "new_deal"
                     ].collidepoint(event.pos):
@@ -1037,6 +1227,9 @@ class SolitaireGUI:
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             self.mouse_pos = event.pos
+            if self._session_pill_rect().collidepoint(event.pos):
+                self._pressed_ui_btn = "top_session"
+                return True
             bar_btns = self._bottom_bar_rects()
             if bar_btns["undo"].collidepoint(event.pos):
                 self._pressed_ui_btn = (
@@ -1046,6 +1239,11 @@ class SolitaireGUI:
             if bar_btns["redo"].collidepoint(event.pos):
                 self._pressed_ui_btn = (
                     "bar_redo" if self.can_redo_ui else "bar_noop"
+                )
+                return True
+            if bar_btns["restart"].collidepoint(event.pos):
+                self._pressed_ui_btn = (
+                    "bar_restart" if self._has_dealt_cards() else "bar_noop"
                 )
                 return True
             if bar_btns["new_deal"].collidepoint(event.pos):
@@ -1068,7 +1266,12 @@ class SolitaireGUI:
                 bar_btns = self._bottom_bar_rects()
                 pressed = self._pressed_ui_btn
                 self._pressed_ui_btn = None
-                if pressed == "bar_undo" and bar_btns["undo"].collidepoint(
+                if (
+                    pressed == "top_session"
+                    and self._session_pill_rect().collidepoint(event.pos)
+                ):
+                    self._show_session_modal = True
+                elif pressed == "bar_undo" and bar_btns["undo"].collidepoint(
                     event.pos
                 ):
                     self.undo_move()
@@ -1076,6 +1279,10 @@ class SolitaireGUI:
                     event.pos
                 ):
                     self.redo_move()
+                elif pressed == "bar_restart" and bar_btns[
+                    "restart"
+                ].collidepoint(event.pos):
+                    self.restart_current_deal()
                 elif pressed == "bar_deal" and bar_btns[
                     "new_deal"
                 ].collidepoint(event.pos):
@@ -1114,6 +1321,7 @@ class SolitaireGUI:
     ) -> None:
         """Sync UI state stack and score when an action commits a move."""
         if len(self.board.undo_stack) > prev_undo_depth:
+            self.session.mark_move_made()
             for rec in self.board.undo_stack[prev_undo_depth:]:
                 self.scorer.record_move(rec, self.board.draw_count)
             self.timer.start()
@@ -1378,6 +1586,8 @@ class SolitaireGUI:
         self.animations.draw(self.renderer, self.screen)
         if self._pending_draw_count is not None:
             self._draw_new_deal_popup()
+        elif self._show_session_modal:
+            self._draw_session_popup()
         elif (
             self.show_auto_complete_prompt
             and not self.animations.is_animating
@@ -1778,18 +1988,42 @@ class SolitaireGUI:
                     True,
                     (198, 204, 214),
                 )
+                sess_txt = (
+                    "★ NEW SESSION BEST!   •   "
+                    f"Wins: {self.session.rounds_won}/"
+                    f"{self.session.rounds_played}"
+                    if self.session.is_new_best
+                    else f"Session Wins: {self.session.rounds_won}/"
+                    f"{self.session.rounds_played}   •   "
+                    f"Best: {self.session.best_score:,}"
+                )
+                sess_color = (
+                    (255, 218, 104)
+                    if self.session.is_new_best
+                    else (174, 182, 196)
+                )
+                sess_line = self._banner_sub_font.render(
+                    sess_txt, True, sess_color
+                )
                 self.screen.blit(
                     score_line,
                     (
                         box.centerx - score_line.get_width() // 2,
-                        box.top + 104,
+                        box.top + 98,
                     ),
                 )
                 self.screen.blit(
                     meta_line,
                     (
                         box.centerx - meta_line.get_width() // 2,
-                        box.top + 134,
+                        box.top + 126,
+                    ),
+                )
+                self.screen.blit(
+                    sess_line,
+                    (
+                        box.centerx - sess_line.get_width() // 2,
+                        box.top + 154,
                     ),
                 )
             else:
@@ -1820,6 +2054,15 @@ class SolitaireGUI:
                 icon="undo",
             )
 
+        restart_btn = self._end_dialog_restart_rect()
+        self._draw_action_button(
+            restart_btn,
+            "Restart",
+            enabled=True,
+            hovered=restart_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "modal_restart",
+        )
+
         self._draw_action_button(
             deal_btn,
             "New Deal",
@@ -1827,6 +2070,129 @@ class SolitaireGUI:
             hovered=deal_btn.collidepoint(self.mouse_pos),
             pressed=self._pressed_ui_btn == "modal_deal",
             primary=is_win,
+        )
+
+    def _draw_session_popup(self) -> None:
+        """Render the Session Summary modal with multi-round statistics."""
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
+        )
+        veil.fill((0, 0, 0, 136))
+        self.screen.blit(veil, (0, 0))
+
+        box, reset_btn, close_btn = self._session_dialog_rects()
+        gold = (245, 200, 75)
+
+        shadow = pygame.Surface(
+            (box.width + 16, box.height + 16), pygame.SRCALPHA
+        )
+        pygame.draw.rect(
+            shadow,
+            (0, 0, 0, 145),
+            shadow.get_rect(),
+            border_radius=CARD_RADIUS + 8,
+        )
+        self.screen.blit(shadow, (box.x - 8, box.y + 4))
+
+        pygame.draw.rect(
+            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
+        )
+        pygame.draw.rect(
+            self.screen, gold, box, width=2, border_radius=CARD_RADIUS + 4
+        )
+        pygame.draw.rect(
+            self.screen,
+            (136, 114, 68),
+            box.inflate(-12, -12),
+            width=1,
+            border_radius=CARD_RADIUS,
+        )
+
+        if self._popup_title_font and self._banner_sub_font:
+            title = self._popup_title_font.render(
+                "SESSION SUMMARY", True, gold
+            )
+            self.screen.blit(
+                title, (box.centerx - title.get_width() // 2, box.top + 20)
+            )
+            lines = [
+                (
+                    f"Rounds Played: {self.session.rounds_played}   •   "
+                    f"Wins: {self.session.rounds_won} "
+                    f"({self.session.win_rate:.0f}%)",
+                    (230, 234, 242),
+                ),
+                (
+                    f"Best Score: {self.session.best_score:,}   •   "
+                    f"Best Time: {self.session.formatted_best_time}",
+                    gold,
+                ),
+                (
+                    f"Total Session Score: {self.session.total_score:,}",
+                    (198, 204, 214),
+                ),
+            ]
+            for idx, (text, color) in enumerate(lines):
+                surf = self._banner_sub_font.render(text, True, color)
+                self.screen.blit(
+                    surf,
+                    (
+                        box.centerx - surf.get_width() // 2,
+                        box.top + 66 + idx * 28,
+                    ),
+                )
+
+            recent = self.session.history[-3:]
+            rec_font = self._hud_font or self._banner_sub_font
+            if recent:
+                for idx, item in enumerate(reversed(recent)):
+                    tag = "WIN" if item.won else "END"
+                    mins, secs = divmod(max(0, int(item.elapsed)), 60)
+                    row_txt = (
+                        f"Round #{item.round_number}  [{tag}]   "
+                        f"{item.final_score:,} pts   •   "
+                        f"{mins:02d}:{secs:02d}   •   "
+                        f"Draw {item.draw_count}"
+                    )
+                    row_col = (
+                        (182, 228, 194) if item.won else (164, 170, 184)
+                    )
+                    r_surf = rec_font.render(row_txt, True, row_col)
+                    self.screen.blit(
+                        r_surf,
+                        (
+                            box.centerx - r_surf.get_width() // 2,
+                            box.top + 158 + idx * 22,
+                        ),
+                    )
+            else:
+                empty = rec_font.render(
+                    "Finish or restart a round to build session history.",
+                    True,
+                    (148, 156, 170),
+                )
+                self.screen.blit(
+                    empty,
+                    (box.centerx - empty.get_width() // 2, box.top + 176),
+                )
+
+        has_stats = (
+            self.session.rounds_played > 0 or bool(self.session.history)
+        )
+        self._draw_action_button(
+            reset_btn,
+            "Reset Session",
+            enabled=has_stats,
+            hovered=has_stats and reset_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "modal_session_reset",
+        )
+        self._draw_action_button(
+            close_btn,
+            "Close",
+            enabled=True,
+            hovered=close_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "modal_session_close",
+            primary=True,
         )
 
     def _draw_new_deal_popup(self) -> None:
@@ -1936,6 +2302,10 @@ class SolitaireGUI:
         gold = (245, 200, 75)
         silver = (232, 236, 244)
 
+        sess_val = (
+            f"{self.session.rounds_won}/{self.session.rounds_played}"
+            f" • ★{self.session.best_score:,}"
+        )
         stats: list[tuple[str, str, tuple[int, int, int], float | None]] = [
             ("TIME", self.timer.formatted, silver, None),
             ("SCORE", f"{self.scorer.display_score:,}", silver, None),
@@ -1946,30 +2316,36 @@ class SolitaireGUI:
                 max(0.0, min(1.0, (mult - 1.0) / 10.0)),
             ),
             ("MOVES", str(self.scorer.moves), silver, None),
+            ("SESSION", sess_val, gold, None),
         ]
 
-        pill_w = 172
-        pill_h = 30
-        gap = 18
-        total_w = len(stats) * pill_w + (len(stats) - 1) * gap
-        start_x = (self.win_width - total_w) // 2
-        pill_y = (TOP_BAR_HEIGHT - pill_h) // 2
-
+        pill_rects = self._top_bar_pill_rects()
         for idx, (caption, value, val_color, progress) in enumerate(stats):
-            px = start_x + idx * (pill_w + gap)
-            rect = pygame.Rect(px, pill_y, pill_w, pill_h)
+            rect = pill_rects[idx]
+            pill_w, pill_h = rect.size
+            is_sess = caption == "SESSION"
+            sess_hover = (
+                is_sess
+                and not self.auto_completing
+                and self._pending_draw_count is None
+                and rect.collidepoint(self.mouse_pos)
+            )
             pill_surf = pygame.Surface(rect.size, pygame.SRCALPHA)
+            bg_rgba = (
+                (40, 48, 62, 210) if sess_hover else (26, 32, 42, 185)
+            )
             pygame.draw.rect(
                 pill_surf,
-                (26, 32, 42, 185),
+                bg_rgba,
                 pill_surf.get_rect(),
                 border_radius=7,
             )
-            border_rgba = (
-                (212, 178, 102, 120)
-                if progress is not None and mult_active
-                else (120, 130, 148, 80)
-            )
+            if sess_hover or (is_sess and self._show_session_modal):
+                border_rgba = (245, 200, 75, 195)
+            elif progress is not None and mult_active:
+                border_rgba = (212, 178, 102, 120)
+            else:
+                border_rgba = (120, 130, 148, 80)
             pygame.draw.rect(
                 pill_surf,
                 border_rgba,
@@ -2021,9 +2397,16 @@ class SolitaireGUI:
         self.screen.blit(bar, (0, bar_y))
 
         btns = self._bottom_bar_rects()
-        modal_open = self._pending_draw_count is not None
+        modal_open = (
+            self._pending_draw_count is not None or self._show_session_modal
+        )
         undo_ok = self.can_undo_ui and not modal_open
         redo_ok = self.can_redo_ui
+        restart_ok = (
+            self._has_dealt_cards()
+            and not self.auto_completing
+            and not modal_open
+        )
         deal_ok = not self.auto_completing and not modal_open
 
         self._draw_action_button(
@@ -2041,6 +2424,15 @@ class SolitaireGUI:
             hovered=redo_ok and btns["redo"].collidepoint(self.mouse_pos),
             pressed=self._pressed_ui_btn == "bar_redo",
             icon="redo",
+        )
+        self._draw_action_button(
+            btns["restart"],
+            "Restart",
+            enabled=restart_ok,
+            hovered=(
+                restart_ok and btns["restart"].collidepoint(self.mouse_pos)
+            ),
+            pressed=self._pressed_ui_btn == "bar_restart",
         )
         self._draw_action_button(
             btns["new_deal"],

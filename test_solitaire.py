@@ -16,7 +16,7 @@ from rules import (
     can_move_to_tableau,
     is_valid_tableau_sequence,
 )
-from scoring import GameTimer, ScoreTracker
+from scoring import GameSession, GameTimer, ScoreTracker
 from theme import ThemeManager
 
 
@@ -1210,6 +1210,115 @@ class TestPhase5TimerAndScoring(unittest.TestCase):
         self.assertEqual(win_gui.scorer.base_score, 200)
         self.assertEqual(win_gui.scorer.display_score, 1800)
         win_gui.draw()
+
+    def test_session_multi_round_stats_restart_seed_and_history(self) -> None:
+        """GameSession tracks played/won rounds, bests, and seed restarts."""
+        session = GameSession()
+        seed_unused = session.begin_round(seed=111, draw_count=1)
+        self.assertEqual(seed_unused, 111)
+        # Replacing an untouched deal (0 moves) does not count a played round
+        seed_one = session.begin_round(seed=222, draw_count=2)
+        self.assertEqual(seed_one, 222)
+        self.assertEqual(session.rounds_played, 0)
+        self.assertEqual(len(session.history), 0)
+
+        # Round 1: play and win at 04:00 (x7.0) with base 100 -> final 700
+        session.mark_move_made()
+        session.scorer.base_score = 100
+        session.scorer.moves = 12
+        session.timer.start()
+        session.timer.tick(240.0)
+        final_one = session.record_win()
+        self.assertEqual(final_one, 700)
+        self.assertEqual(session.rounds_played, 1)
+        self.assertEqual(session.rounds_won, 1)
+        self.assertEqual(session.best_score, 700)
+        self.assertTrue(session.is_new_best)
+        self.assertEqual(session.formatted_best_time, "04:00")
+        self.assertAlmostEqual(session.win_rate, 100.0)
+
+        # Round 2: restart same seed (222), make 1 move, then abandon for Rd 3
+        restarted_seed = session.restart_round()
+        self.assertEqual(restarted_seed, 222)
+        self.assertEqual(session.current_draw_count, 2)
+        self.assertFalse(session.is_new_best)
+        self.assertEqual(session.scorer.base_score, 0)
+        session.mark_move_made()
+        session.scorer.base_score = 15
+        session.begin_round(seed=333, draw_count=3)
+        self.assertEqual(session.rounds_played, 2)
+        self.assertEqual(session.rounds_won, 1)
+        self.assertAlmostEqual(session.win_rate, 50.0)
+        self.assertEqual(len(session.history), 2)
+        self.assertFalse(session.history[-1].won)
+        self.assertEqual(session.total_score, 715)
+
+        # Round 3: faster win (02:00 -> x9.0) with base 50 -> final 450 (< 700)
+        session.mark_move_made()
+        session.scorer.base_score = 50
+        session.timer.start()
+        session.timer.tick(120.0)
+        session.record_win()
+        self.assertFalse(session.is_new_best)
+        self.assertEqual(session.best_score, 700)
+        self.assertEqual(session.formatted_best_time, "02:00")
+        self.assertEqual(session.rounds_won, 2)
+        self.assertEqual(session.rounds_played, 3)
+
+        session.reset_session()
+        self.assertEqual(session.rounds_played, 0)
+        self.assertEqual(session.rounds_won, 0)
+        self.assertEqual(session.best_score, 0)
+        self.assertEqual(session.formatted_best_time, "--:--")
+        self.assertEqual(len(session.history), 0)
+
+    def test_gui_restart_deal_and_session_modal_controls(self) -> None:
+        """Restart replays exact layout and Session modal pauses/resets."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=77)
+        gui.animations.update(2.0)
+        initial_layout = gui.board.render_text()
+
+        # Draw from stock -> starts round 1 and alters board state
+        sx, sy = gui.stock_pos
+        self._click(gui, (sx + 20, sy + 20))
+        gui.update(30.0)
+        self.assertNotEqual(gui.board.render_text(), initial_layout)
+        self.assertEqual(gui.session.rounds_played, 1)
+        self.assertAlmostEqual(gui.timer.elapsed, 30.0)
+
+        # Click top-bar SESSION pill -> opens modal and pauses timer
+        self._click(gui, gui._session_pill_rect().center)
+        self.assertTrue(gui._show_session_modal)
+        gui.draw()
+        gui.update(45.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 30.0)
+
+        # Close Session modal, then click bottom Restart button
+        _, reset_btn, close_btn = gui._session_dialog_rects()
+        self._click(gui, close_btn.center)
+        self.assertFalse(gui._show_session_modal)
+
+        btns = gui._bottom_bar_rects()
+        self._click(gui, btns["restart"].center)
+        gui.animations.update(2.0)
+        self.assertEqual(gui.board.render_text(), initial_layout)
+        self.assertEqual(gui.timer.elapsed, 0.0)
+        self.assertEqual(gui.scorer.base_score, 0)
+        self.assertEqual(len(gui.session.history), 1)
+        self.assertFalse(gui.session.history[0].won)
+
+        # Reopen Session modal via [S] key and reset session stats
+        gui.handle_event(
+            pygame.event.Event(pygame.KEYDOWN, {"key": pygame.K_s})
+        )
+        self.assertTrue(gui._show_session_modal)
+        _, reset_btn, close_btn = gui._session_dialog_rects()
+        self._click(gui, reset_btn.center)
+        self.assertEqual(gui.session.rounds_played, 0)
+        self.assertEqual(len(gui.session.history), 0)
+        self._click(gui, close_btn.center)
+        self.assertFalse(gui._show_session_modal)
 
 
 if __name__ == "__main__":

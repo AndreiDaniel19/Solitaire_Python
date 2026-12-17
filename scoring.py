@@ -1,6 +1,7 @@
-"""Game timer and Klondike scoring engine with time-based win multiplier."""
+"""Timer, Klondike scoring engine, and multi-round session management."""
 
 from dataclasses import dataclass
+import random
 
 from board import MoveKind, MoveRecord
 from card import Rank, Suit
@@ -240,3 +241,150 @@ class ScoreTracker:
     def record_redo(self, record: MoveRecord, draw_count: int = 1) -> int:
         """Re-score a redone board move and return the applied score delta."""
         return self.record_move(record, draw_count=draw_count)
+
+
+@dataclass(frozen=True)
+class RoundSummary:
+    """Immutable snapshot of a completed or abandoned round in a session."""
+
+    round_number: int
+    won: bool
+    final_score: int
+    base_score: int
+    elapsed: float
+    moves: int
+    draw_count: int
+
+
+class GameSession:
+    """Manages multi-round session statistics and deal seed replay."""
+
+    def __init__(
+        self,
+        timer: GameTimer | None = None,
+        scorer: ScoreTracker | None = None,
+    ) -> None:
+        self.timer: GameTimer = timer if timer is not None else GameTimer()
+        self.scorer: ScoreTracker = (
+            scorer if scorer is not None else ScoreTracker()
+        )
+        self.current_seed: int | None = None
+        self.current_draw_count: int = 1
+        self.rounds_played: int = 0
+        self.rounds_won: int = 0
+        self.best_score: int = 0
+        self.best_time: float | None = None
+        self.total_score: int = 0
+        self.is_new_best: bool = False
+        self.history: list[RoundSummary] = []
+        self._round_active: bool = False
+        self._round_won_recorded: bool = False
+
+    def _archive_unfinished_round(self) -> None:
+        """Record an active non-winning round before starting another deal."""
+        if not self._round_active or self._round_won_recorded:
+            return
+        pts = self.scorer.base_score
+        self.total_score += pts
+        self.history.append(
+            RoundSummary(
+                round_number=self.rounds_played,
+                won=False,
+                final_score=pts,
+                base_score=pts,
+                elapsed=self.timer.elapsed,
+                moves=self.scorer.moves,
+                draw_count=self.current_draw_count,
+            )
+        )
+
+    def begin_round(
+        self,
+        seed: int | None = None,
+        *,
+        draw_count: int = 1,
+    ) -> int:
+        """Archive active round, reset round state, and return deal seed."""
+        self._archive_unfinished_round()
+        resolved_seed = (
+            seed if seed is not None else random.randrange(2**32)
+        )
+        self.current_seed = resolved_seed
+        self.current_draw_count = draw_count
+        self._round_active = False
+        self._round_won_recorded = False
+        self.is_new_best = False
+        self.timer.reset()
+        self.scorer.reset()
+        return resolved_seed
+
+    def restart_round(self) -> int:
+        """Restart the current deal with the same seed and draw count."""
+        return self.begin_round(
+            seed=self.current_seed,
+            draw_count=self.current_draw_count,
+        )
+
+    def mark_move_made(self) -> None:
+        """Count the current round as played once its first move occurs."""
+        if not self._round_active:
+            self._round_active = True
+            self.rounds_played += 1
+
+    def record_win(self) -> int:
+        """Finalize victory score and update session-wide records once."""
+        self.mark_move_made()
+        final_pts = self.scorer.finalize_win(self.timer.multiplier)
+        if not self._round_won_recorded:
+            self._round_won_recorded = True
+            self.rounds_won += 1
+            self.total_score += final_pts
+            if final_pts > self.best_score:
+                self.best_score = final_pts
+                self.is_new_best = True
+            if self.best_time is None or self.timer.elapsed < self.best_time:
+                self.best_time = self.timer.elapsed
+            self.history.append(
+                RoundSummary(
+                    round_number=self.rounds_played,
+                    won=True,
+                    final_score=final_pts,
+                    base_score=self.scorer.base_score,
+                    elapsed=self.timer.elapsed,
+                    moves=self.scorer.moves,
+                    draw_count=self.current_draw_count,
+                )
+            )
+        return final_pts
+
+    def reset_session(self) -> None:
+        """Clear all accumulated session statistics while keeping the deal."""
+        self.rounds_played = 0
+        self.rounds_won = 0
+        self.best_score = 0
+        self.best_time = None
+        self.total_score = 0
+        self.is_new_best = False
+        self.history.clear()
+        self._round_active = False
+        self._round_won_recorded = self.scorer.final_score is not None
+
+    @property
+    def win_rate(self) -> float:
+        """Return session win percentage in [0.0, 100.0]."""
+        if self.rounds_played == 0:
+            return 0.0
+        return (self.rounds_won / self.rounds_played) * 100.0
+
+    @property
+    def formatted_best_time(self) -> str:
+        """Return fastest winning time formatted as MM:SS, or --:--."""
+        if self.best_time is None:
+            return "--:--"
+        total_seconds = max(0, int(self.best_time))
+        minutes, seconds = divmod(total_seconds, 60)
+        if minutes >= 60:
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
+
