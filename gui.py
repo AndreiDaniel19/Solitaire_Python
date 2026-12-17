@@ -16,6 +16,7 @@ from board import (
 from card import Card, Suit
 from card_renderer import CardRenderer
 from rules import is_valid_tableau_sequence
+from scoring import GameTimer, ScoreTracker
 from theme import (
     CARD_HEIGHT,
     CARD_RADIUS,
@@ -38,6 +39,7 @@ AUTO_COMPLETE_INTERVAL = 0.065
 AUTO_COMPLETE_FLIGHT = 0.30
 AUTO_COMPLETE_ARC = 28.0
 FOUNDATION_PULSE_TIME = 0.22
+TOP_BAR_HEIGHT = 42
 BOTTOM_BAR_HEIGHT = 48
 UNDO_REDO_DURATION = 0.16
 WASTE_FAN_OFFSET = 36
@@ -86,6 +88,8 @@ class SolitaireGUI:
         self.animations = AnimationManager()
 
         self._hud_font = pygame.font.SysFont("segoeui", 14)
+        self._hud_label_font = pygame.font.SysFont("segoeui", 11, bold=True)
+        self._hud_value_font = pygame.font.SysFont("segoeui", 16, bold=True)
         self._banner_title_font = pygame.font.SysFont("georgia", 30, bold=True)
         self._banner_sub_font = pygame.font.SysFont("segoeui", 16)
         self._popup_title_font = pygame.font.SysFont("georgia", 25, bold=True)
@@ -113,6 +117,8 @@ class SolitaireGUI:
         self._loss_suppressed: bool = False
         self._pressed_ui_btn: str | None = None
         self._pending_draw_count: int | None = None
+        self.timer = GameTimer()
+        self.scorer = ScoreTracker()
         self._reset_stock_cycle()
         self._refresh_game_result()
 
@@ -234,6 +240,8 @@ class SolitaireGUI:
         self._loss_suppressed = False
         self._pressed_ui_btn = None
         self._pending_draw_count = None
+        self.timer.reset()
+        self.scorer.reset()
         for suit in Suit:
             self._foundation_pulses[suit] = 0.0
         self.board.deal_new_game(seed=seed)
@@ -273,6 +281,8 @@ class SolitaireGUI:
         if self.board.is_won():
             self.game_result = "win"
             self.show_auto_complete_prompt = False
+            self.timer.stop()
+            self.scorer.finalize_win(self.timer.multiplier)
         elif (
             not self._loss_suppressed
             and self.board.is_lost()
@@ -280,8 +290,11 @@ class SolitaireGUI:
         ):
             self.game_result = "loss"
             self.show_auto_complete_prompt = False
+            self.timer.stop()
         else:
             self.game_result = None
+            if not self.auto_completing and self.timer.finished:
+                self.timer.reopen()
             self._sync_auto_complete_prompt()
 
     @property
@@ -426,7 +439,9 @@ class SolitaireGUI:
 
         self._stock_exhausted = False
         redo_ui = self._capture_ui_state()
-        self.board.undo()
+        undone = self.board.undo()
+        if undone is not None:
+            self.scorer.record_undo(undone)
 
         if self._ui_undo_stack:
             prev_ui = self._ui_undo_stack.pop()
@@ -477,7 +492,10 @@ class SolitaireGUI:
         starts = self._record_source_positions(record)
 
         undo_ui = self._capture_ui_state()
-        self.board.redo()
+        redone = self.board.redo()
+        if redone is not None:
+            self.scorer.record_redo(redone, self.board.draw_count)
+            self.timer.start()
 
         if self._ui_redo_stack:
             next_ui = self._ui_redo_stack.pop()
@@ -582,9 +600,9 @@ class SolitaireGUI:
     ) -> tuple[pygame.Rect, pygame.Rect | None, pygame.Rect]:
         """Return (dialog_box, undo_button_or_none, new_deal_button) rects."""
         is_win = self.game_result == "win"
-        box = pygame.Rect(0, 0, 468 if is_win else 484, 188)
+        box = pygame.Rect(0, 0, 476 if is_win else 484, 244 if is_win else 226)
         box.center = (self.win_width // 2, self.win_height // 2)
-        btn_y = box.bottom - 60
+        btn_y = box.bottom - 58
         if is_win:
             deal_btn = pygame.Rect(0, 0, 196, 42)
             deal_btn.topleft = (box.centerx - deal_btn.width // 2, btn_y)
@@ -643,11 +661,13 @@ class SolitaireGUI:
         self.dragging = False
         self.auto_completing = True
         self._auto_complete_timer = 0.0
+        self.timer.stop()
         self._step_auto_complete()
         return True
 
     def _step_auto_complete(self) -> None:
         """Launch the next lowest-rank card toward its foundation pile."""
+        prev_depth = len(self.board.undo_stack)
         source = self.board.next_auto_complete_source()
         if source is not None:
             zone, col_idx = source
@@ -684,6 +704,9 @@ class SolitaireGUI:
             )
             moved = self.board.move_waste_to_foundation()
 
+        for rec in self.board.undo_stack[prev_depth:]:
+            self.scorer.record_move(rec, self.board.draw_count)
+
         if not moved:
             self.auto_completing = False
             self._refresh_game_result()
@@ -707,7 +730,7 @@ class SolitaireGUI:
             self._auto_complete_timer += AUTO_COMPLETE_INTERVAL
 
     def update(self, dt: float) -> None:
-        """Advance card animations, foundation glows, and auto-complete."""
+        """Advance card animations, timer, glows, and auto-complete."""
         self.animations.update(dt)
         for suit in Suit:
             if self._foundation_pulses[suit] > 0.0:
@@ -721,10 +744,24 @@ class SolitaireGUI:
                 self._step_auto_complete()
 
         self._sync_auto_complete_prompt()
+        modal_paused = (
+            self._pending_draw_count is not None
+            or self.show_auto_complete_prompt
+            or self.auto_completing
+            or self.game_result is not None
+        )
+        if modal_paused:
+            self.timer.pause()
+        else:
+            self.timer.resume()
+        self.timer.tick(dt)
 
     def hit_test(self, pos: tuple[int, int]) -> Selection | None:
         """Identify the topmost selectable card, stack, or stock at pos."""
-        if pos[1] >= self.win_height - BOTTOM_BAR_HEIGHT:
+        if (
+            pos[1] < TOP_BAR_HEIGHT
+            or pos[1] >= self.win_height - BOTTOM_BAR_HEIGHT
+        ):
             return None
 
         for col_idx in range(TABLEAU_COLUMNS):
@@ -1075,8 +1112,11 @@ class SolitaireGUI:
         pre_state: _UiState,
         prev_undo_depth: int,
     ) -> None:
-        """Sync UI state stack when a player action commits a board move."""
+        """Sync UI state stack and score when an action commits a move."""
         if len(self.board.undo_stack) > prev_undo_depth:
+            for rec in self.board.undo_stack[prev_undo_depth:]:
+                self.scorer.record_move(rec, self.board.draw_count)
+            self.timer.start()
             self._ui_undo_stack.append(pre_state)
             self._ui_redo_stack.clear()
             self._loss_suppressed = False
@@ -1345,6 +1385,7 @@ class SolitaireGUI:
             self._draw_auto_complete_popup()
         elif self.game_result is not None and not self.animations.is_animating:
             self._draw_end_overlay()
+        self._draw_top_bar()
         self._draw_hud()
 
     def _draw_top_piles(self, hidden_ids: set[int]) -> None:
@@ -1711,11 +1752,61 @@ class SolitaireGUI:
             title = self._banner_title_font.render(title_txt, True, accent)
             sub = self._banner_sub_font.render(sub_txt, True, (228, 232, 238))
             self.screen.blit(
-                title, (box.centerx - title.get_width() // 2, box.top + 24)
+                title, (box.centerx - title.get_width() // 2, box.top + 22)
             )
             self.screen.blit(
-                sub, (box.centerx - sub.get_width() // 2, box.top + 74)
+                sub, (box.centerx - sub.get_width() // 2, box.top + 66)
             )
+            if is_win:
+                mult = (
+                    self.scorer.won_multiplier
+                    if self.scorer.won_multiplier is not None
+                    else self.timer.multiplier
+                )
+                final_pts = self.scorer.display_score
+                base_pts = self.scorer.base_score
+                score_font = self._hud_value_font or self._banner_sub_font
+                score_line = score_font.render(
+                    f"Final Score: {final_pts:,}   "
+                    f"(Base {base_pts:,} × x{mult:.2f})",
+                    True,
+                    (245, 200, 75),
+                )
+                meta_line = self._banner_sub_font.render(
+                    f"Time: {self.timer.formatted}   •   "
+                    f"Moves: {self.scorer.moves}",
+                    True,
+                    (198, 204, 214),
+                )
+                self.screen.blit(
+                    score_line,
+                    (
+                        box.centerx - score_line.get_width() // 2,
+                        box.top + 104,
+                    ),
+                )
+                self.screen.blit(
+                    meta_line,
+                    (
+                        box.centerx - meta_line.get_width() // 2,
+                        box.top + 134,
+                    ),
+                )
+            else:
+                meta_line = self._banner_sub_font.render(
+                    f"Score: {self.scorer.base_score:,}   •   "
+                    f"Time: {self.timer.formatted}   •   "
+                    f"Moves: {self.scorer.moves}",
+                    True,
+                    (206, 212, 222),
+                )
+                self.screen.blit(
+                    meta_line,
+                    (
+                        box.centerx - meta_line.get_width() // 2,
+                        box.top + 110,
+                    ),
+                )
 
         if undo_btn is not None:
             can_undo = self.can_undo_ui
@@ -1814,6 +1905,107 @@ class SolitaireGUI:
                 enabled=True,
                 hovered=cancel_btn.collidepoint(self.mouse_pos),
                 pressed=self._pressed_ui_btn == "modal_draw_cancel",
+            )
+
+    def _draw_top_bar(self) -> None:
+        """Render the top status bar with timer, score, and multiplier."""
+        bar = pygame.Surface(
+            (self.win_width, TOP_BAR_HEIGHT), pygame.SRCALPHA
+        )
+        bar.fill((10, 14, 20, 172))
+        pygame.draw.line(
+            bar,
+            (212, 178, 102, 56),
+            (0, TOP_BAR_HEIGHT - 1),
+            (self.win_width, TOP_BAR_HEIGHT - 1),
+            1,
+        )
+        self.screen.blit(bar, (0, 0))
+
+        label_font = self._hud_label_font or self._hud_font
+        value_font = self._hud_value_font or self._hud_font
+        if label_font is None or value_font is None:
+            return
+
+        mult = (
+            self.scorer.won_multiplier
+            if self.scorer.won_multiplier is not None
+            else self.timer.multiplier
+        )
+        mult_active = mult > 1.005
+        gold = (245, 200, 75)
+        silver = (232, 236, 244)
+
+        stats: list[tuple[str, str, tuple[int, int, int], float | None]] = [
+            ("TIME", self.timer.formatted, silver, None),
+            ("SCORE", f"{self.scorer.display_score:,}", silver, None),
+            (
+                "MULTIPLIER",
+                f"x{mult:.2f}",
+                gold if mult_active else (188, 194, 206),
+                max(0.0, min(1.0, (mult - 1.0) / 10.0)),
+            ),
+            ("MOVES", str(self.scorer.moves), silver, None),
+        ]
+
+        pill_w = 172
+        pill_h = 30
+        gap = 18
+        total_w = len(stats) * pill_w + (len(stats) - 1) * gap
+        start_x = (self.win_width - total_w) // 2
+        pill_y = (TOP_BAR_HEIGHT - pill_h) // 2
+
+        for idx, (caption, value, val_color, progress) in enumerate(stats):
+            px = start_x + idx * (pill_w + gap)
+            rect = pygame.Rect(px, pill_y, pill_w, pill_h)
+            pill_surf = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(
+                pill_surf,
+                (26, 32, 42, 185),
+                pill_surf.get_rect(),
+                border_radius=7,
+            )
+            border_rgba = (
+                (212, 178, 102, 120)
+                if progress is not None and mult_active
+                else (120, 130, 148, 80)
+            )
+            pygame.draw.rect(
+                pill_surf,
+                border_rgba,
+                pill_surf.get_rect(),
+                width=1,
+                border_radius=7,
+            )
+            if progress is not None and progress > 0.0:
+                bar_max_w = pill_w - 16
+                fill_w = max(2, int(round(bar_max_w * progress)))
+                pygame.draw.rect(
+                    pill_surf,
+                    (64, 58, 42, 160),
+                    pygame.Rect(8, pill_h - 4, bar_max_w, 2),
+                    border_radius=1,
+                )
+                pygame.draw.rect(
+                    pill_surf,
+                    (245, 200, 75, 220),
+                    pygame.Rect(8, pill_h - 4, fill_w, 2),
+                    border_radius=1,
+                )
+            self.screen.blit(pill_surf, rect.topleft)
+
+            lbl_surf = label_font.render(caption, True, (154, 162, 176))
+            val_surf = value_font.render(value, True, val_color)
+            self.screen.blit(
+                lbl_surf,
+                (rect.left + 12, rect.centery - lbl_surf.get_height() // 2),
+            )
+            self.screen.blit(
+                val_surf,
+                (
+                    rect.right - 12 - val_surf.get_width(),
+                    rect.centery - val_surf.get_height() // 2,
+                ),
             )
 
     def _draw_hud(self) -> None:

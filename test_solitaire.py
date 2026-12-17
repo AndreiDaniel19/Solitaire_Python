@@ -1,4 +1,4 @@
-"""Unit tests and console check for Phases 1 through 4 of Solitaire."""
+"""Unit tests and console check for Phases 1 through 5 of Solitaire."""
 
 import os
 import unittest
@@ -6,7 +6,7 @@ import unittest
 import pygame
 
 from animation import AnimationManager
-from board import TABLEAU_COLUMNS, Board, MoveKind
+from board import TABLEAU_COLUMNS, Board, MoveKind, MoveRecord
 from card import Card, Color, Rank, Suit
 from deck import Deck
 from gui import SolitaireGUI
@@ -16,6 +16,7 @@ from rules import (
     can_move_to_tableau,
     is_valid_tableau_sequence,
 )
+from scoring import GameTimer, ScoreTracker
 from theme import ThemeManager
 
 
@@ -931,6 +932,284 @@ class TestPhase4UndoRedo(unittest.TestCase):
         self.assertEqual(gui.board.draw_count, 2)
         self.assertEqual(len(gui.board.waste), 0)
         self.assertFalse(gui.board.can_undo())
+
+
+class TestPhase5TimerAndScoring(unittest.TestCase):
+    """Verify GameTimer, ScoreTracker rules, anti-exploits, and GUI HUD."""
+
+    @staticmethod
+    def _click(gui: SolitaireGUI, pos: tuple[int, int]) -> None:
+        """Simulate a full left-mouse button press and release at pos."""
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": pos}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": pos}
+            )
+        )
+
+    def test_timer_lazy_start_pause_stop_and_multiplier(self) -> None:
+        """Timer waits for first move, pauses cleanly, and scales 11x..1x."""
+        timer = GameTimer()
+        timer.tick(25.0)
+        self.assertEqual(timer.elapsed, 0.0)
+        self.assertEqual(timer.formatted, "00:00")
+        self.assertAlmostEqual(timer.multiplier, 11.0)
+
+        timer.start()
+        timer.tick(180.0)
+        self.assertEqual(timer.formatted, "03:00")
+        self.assertAlmostEqual(timer.multiplier, 8.0)
+
+        timer.pause()
+        timer.tick(60.0)
+        self.assertEqual(timer.elapsed, 180.0)
+
+        timer.resume()
+        timer.tick(120.0)
+        self.assertEqual(timer.formatted, "05:00")
+        self.assertAlmostEqual(timer.multiplier, 6.0)
+
+        timer.tick(300.0)
+        self.assertEqual(timer.formatted, "10:00")
+        self.assertAlmostEqual(timer.multiplier, 1.0)
+
+        timer.tick(3061.0)
+        self.assertEqual(timer.formatted, "01:01:01")
+        self.assertAlmostEqual(timer.multiplier, 1.0)
+
+        timer.stop()
+        timer.tick(30.0)
+        self.assertEqual(timer.elapsed, 3661.0)
+        timer.reopen()
+        timer.tick(4.0)
+        self.assertEqual(timer.elapsed, 3665.0)
+
+    def test_microsoft_move_points_and_non_flip_tableau_zero(self) -> None:
+        """Move types award Microsoft values and repeated non-flips give 0."""
+        scorer = ScoreTracker()
+        c_ace = Card(Suit.SPADES, Rank.ACE, face_up=True)
+        c_six = Card(Suit.HEARTS, Rank.SIX, face_up=True)
+
+        # Waste -> Tableau: +5
+        scorer.record_move(
+            MoveRecord(kind=MoveKind.WASTE_TO_TABLEAU, cards=(c_six,))
+        )
+        self.assertEqual(scorer.base_score, 5)
+
+        # Waste -> Foundation: +10 (total 15)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.WASTE_TO_FOUNDATION,
+                cards=(c_ace,),
+                target_suit=Suit.SPADES,
+            )
+        )
+        self.assertEqual(scorer.base_score, 15)
+
+        # Tableau -> Tableau without flip: 0 (no farming back and forth)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_TABLEAU,
+                cards=(c_six,),
+                flipped_source_top=False,
+            )
+        )
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_TABLEAU,
+                cards=(c_six,),
+                flipped_source_top=False,
+            )
+        )
+        self.assertEqual(scorer.base_score, 15)
+
+        # Tableau -> Tableau with flip: +5 (total 20)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_TABLEAU,
+                cards=(c_six,),
+                flipped_source_top=True,
+            )
+        )
+        self.assertEqual(scorer.base_score, 20)
+
+        # Tableau -> Foundation with flip: +10 + 5 = +15 (total 35)
+        c_two = Card(Suit.SPADES, Rank.TWO, face_up=True)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_FOUNDATION,
+                cards=(c_two,),
+                target_suit=Suit.SPADES,
+                flipped_source_top=True,
+            )
+        )
+        self.assertEqual(scorer.base_score, 35)
+
+        # Foundation -> Tableau (-15 -> 20) then back up (+10 -> 30, net -5)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.FOUNDATION_TO_TABLEAU,
+                cards=(c_two,),
+                source_suit=Suit.SPADES,
+            )
+        )
+        self.assertEqual(scorer.base_score, 20)
+        scorer.record_move(
+            MoveRecord(
+                kind=MoveKind.TABLEAU_TO_FOUNDATION,
+                cards=(c_two,),
+                target_suit=Suit.SPADES,
+            )
+        )
+        self.assertEqual(scorer.base_score, 30)
+
+    def test_foundation_zero_floor_anti_exploit_and_undo_redo(self) -> None:
+        """Pulling from foundation near 0 points cannot farm points back."""
+        scorer = ScoreTracker()
+        ace = Card(Suit.HEARTS, Rank.ACE, face_up=True)
+
+        # Case 1: score is 0 -> pull down (stays 0) -> push back up (stays 0!)
+        pull = MoveRecord(
+            kind=MoveKind.FOUNDATION_TO_TABLEAU,
+            cards=(ace,),
+            source_suit=Suit.HEARTS,
+        )
+        push = MoveRecord(
+            kind=MoveKind.TABLEAU_TO_FOUNDATION,
+            cards=(ace,),
+            target_suit=Suit.HEARTS,
+        )
+        scorer.record_move(pull)
+        self.assertEqual(scorer.base_score, 0)
+        scorer.record_move(push)
+        self.assertEqual(scorer.base_score, 0)
+
+        # Case 2: score is 8 -> pull down pays 8 (score 0) -> push up gets 3
+        scorer.reset()
+        scorer.base_score = 8
+        scorer.record_move(pull)
+        self.assertEqual(scorer.base_score, 0)
+        scorer.record_move(push)
+        self.assertEqual(scorer.base_score, 3)
+
+        # Undoing push restores cap and deducts undo penalty (clamped at 0);
+        # redoing push still awards only 3, never 10.
+        scorer.record_undo(push)
+        self.assertEqual(scorer.base_score, 0)
+        scorer.record_redo(push)
+        self.assertEqual(scorer.base_score, 3)
+
+    def test_recycle_penalties_draw_1_2_3_and_clamped_undo(self) -> None:
+        """Draw 1/2/3 enforce 0/2/3 free recycles and clamped undo deltas."""
+        rec = MoveRecord(kind=MoveKind.STOCK_RECYCLE)
+
+        # Draw 1: 0 free recycles (-100 immediately, clamped at 0)
+        s1 = ScoreTracker()
+        s1.base_score = 35
+        s1.record_move(rec, draw_count=1)
+        self.assertEqual(s1.base_score, 0)
+        # Undo restores 35 (not +100) minus 5 undo penalty = 30
+        s1.record_undo(rec)
+        self.assertEqual(s1.base_score, 30)
+
+        # Draw 2: 2 free recycles, then -20 on 3rd recycle
+        s2 = ScoreTracker()
+        s2.base_score = 50
+        s2.record_move(rec, draw_count=2)
+        s2.record_move(rec, draw_count=2)
+        self.assertEqual(s2.base_score, 50)
+        s2.record_move(rec, draw_count=2)
+        self.assertEqual(s2.base_score, 30)
+        s2.record_undo(rec)
+        self.assertEqual(s2.base_score, 45)
+        s2.record_redo(rec, draw_count=2)
+        self.assertEqual(s2.base_score, 25)
+
+        # Draw 3: 3 free recycles, then -20 on 4th recycle
+        s3 = ScoreTracker()
+        s3.base_score = 50
+        for _ in range(3):
+            s3.record_move(rec, draw_count=3)
+        self.assertEqual(s3.base_score, 50)
+        s3.record_move(rec, draw_count=3)
+        self.assertEqual(s3.base_score, 30)
+
+    def test_gui_timer_pause_undo_penalty_and_win_multiplier(self) -> None:
+        """GUI starts timer on 1st move, pauses on modals, and locks win xN."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=42)
+        gui.update(2.0)
+        self.assertEqual(gui.timer.elapsed, 0.0)
+        self.assertEqual(gui.scorer.base_score, 0)
+
+        # Drag C1 [9♥] onto C5 [10♣], flipping hidden card (+5 pts) & starting
+        c1_x, c1_y = gui.tableau_positions(1)[-1]
+        c5_x, c5_y = gui.tableau_positions(5)[-1]
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                {"button": 1, "pos": (c1_x + 20, c1_y + 20)},
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEMOTION, {"pos": (c5_x + 20, c5_y + 20)}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP,
+                {"button": 1, "pos": (c5_x + 20, c5_y + 20)},
+            )
+        )
+        self.assertEqual(gui.scorer.base_score, 5)
+        self.assertEqual(gui.scorer.moves, 1)
+        self.assertTrue(gui.timer.started)
+
+        gui.update(60.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 60.0)
+        self.assertAlmostEqual(gui.timer.multiplier, 10.0)
+
+        # Opening New Deal modal pauses timer; canceling resumes
+        gui.open_new_deal_dialog()
+        gui.update(45.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 60.0)
+        gui._pending_draw_count = None
+        gui.update(60.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 120.0)
+
+        # Undo reverts +5 and applies -5 penalty (clamped at 0); Redo gives +5
+        btns = gui._bottom_bar_rects()
+        self._click(gui, btns["undo"].center)
+        self.assertEqual(gui.scorer.base_score, 0)
+        self._click(gui, btns["redo"].center)
+        self.assertEqual(gui.scorer.base_score, 5)
+
+        # Set up nearly won board with 1 card left in tableau for auto-complete
+        win_board = Board()
+        for suit in Suit:
+            limit = 12 if suit == Suit.SPADES else 13
+            win_board.foundations[suit] = [
+                Card(suit, Rank(r), face_up=True) for r in range(1, limit + 1)
+            ]
+        win_board.tableau[0] = [Card(Suit.SPADES, Rank.KING, face_up=True)]
+
+        win_gui = SolitaireGUI(board=win_board)
+        win_gui.scorer.base_score = 190
+        win_gui.timer.start()
+        win_gui.timer.elapsed = 120.0  # 02:00 -> x9.00 multiplier
+
+        self.assertTrue(win_gui.start_auto_complete())
+        win_gui.update(1.0)
+        self.assertEqual(win_gui.game_result, "win")
+        self.assertAlmostEqual(win_gui.timer.elapsed, 120.0)
+        self.assertEqual(win_gui.scorer.base_score, 200)
+        self.assertEqual(win_gui.scorer.display_score, 1800)
+        win_gui.draw()
 
 
 if __name__ == "__main__":
