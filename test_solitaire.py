@@ -205,11 +205,11 @@ class TestPhase2GUI(unittest.TestCase):
             os.environ["SDL_VIDEODRIVER"] = cls._prev_driver
 
     def test_theme_discovers_all_bundled_assets_and_cycles(self) -> None:
-        """ThemeManager finds 15 card backs, 15 tables, and cycles cleanly."""
+        """ThemeManager finds 16 3D tables, 16 card backs, and 12 faces."""
         theme = ThemeManager()
-        self.assertEqual(len(theme.card_backs), 15)
-        self.assertEqual(len(theme.backgrounds), 15)
-        self.assertGreaterEqual(len(theme.palettes), 2)
+        self.assertEqual(len(theme.card_backs), 16)
+        self.assertEqual(len(theme.backgrounds), 16)
+        self.assertEqual(len(theme.palettes), 12)
 
         initial_palette = theme.palette.name
         theme.next_palette()
@@ -1319,6 +1319,184 @@ class TestPhase5TimerAndScoring(unittest.TestCase):
         self.assertEqual(len(gui.session.history), 0)
         self._click(gui, close_btn.center)
         self.assertFalse(gui._show_session_modal)
+
+    def test_two_step_themes_menu_felt_bounds_hint_and_rules(self) -> None:
+        """2-step Themes menu switches assets and cards stay inside felt."""
+        gui = SolitaireGUI()
+        gui.start_new_deal(seed=42)
+        gui.animations.update(2.0)
+
+        layout = gui._layout()
+        # Step 1: click dock THEMES -> opens 3-category hub
+        self._click(gui, layout.dock_btns["themes"].center)
+        self.assertEqual(gui._theme_menu_page, "hub")
+        gui.draw()
+
+        hub_rects = gui._theme_dialog_rects()
+        self.assertEqual(
+            set(hub_rects.category_rects.keys()),
+            {"tables", "backs", "faces"},
+        )
+
+        # Step 2a: open 3D Tables gallery (2 pages x 8 = 16), flip to page 2
+        self._click(gui, hub_rects.category_rects["tables"].center)
+        self.assertEqual(gui._theme_menu_page, "tables")
+        t_rects = gui._theme_dialog_rects()
+        self.assertEqual(t_rects.page_count, 2)
+        self.assertEqual(len(t_rects.option_rects), 8)
+        assert t_rects.next_btn is not None
+        self._click(gui, t_rects.next_btn.center)
+        gui.draw()
+        t_p2 = gui._theme_dialog_rects()
+        self.assertEqual(t_p2.subpage, 1)
+        self._click(gui, t_p2.option_rects[3].center)
+        assert gui.theme.background_path is not None
+        self.assertEqual(
+            gui.theme.background_path.stem, "12_bronze_clockwork"
+        )
+        assert t_p2.back_btn is not None
+        self._click(gui, t_p2.back_btn.center)
+        self.assertEqual(gui._theme_menu_page, "hub")
+
+        # Step 2b: open Card Backs gallery (2 pages x 8 = 16), flip to page 2
+        hub_rects = gui._theme_dialog_rects()
+        self._click(gui, hub_rects.category_rects["backs"].center)
+        self.assertEqual(gui._theme_menu_page, "backs")
+        b_rects = gui._theme_dialog_rects()
+        self.assertEqual(b_rects.page_count, 2)
+        assert b_rects.next_btn is not None
+        self._click(gui, b_rects.next_btn.center)
+        gui.draw()
+        b_p2 = gui._theme_dialog_rects()
+        self._click(gui, b_p2.option_rects[0].center)
+        assert gui.theme.card_back_path is not None
+        self.assertEqual(gui.theme.card_back_path.stem, "09_clockwork_chronos")
+        assert b_p2.back_btn is not None
+        self._click(gui, b_p2.back_btn.center)
+
+        # Step 2c: open Card Faces gallery (2 pages x 6 = 12), flip to page 2
+        hub_rects = gui._theme_dialog_rects()
+        self._click(gui, hub_rects.category_rects["faces"].center)
+        self.assertEqual(gui._theme_menu_page, "faces")
+        f_rects = gui._theme_dialog_rects()
+        self.assertEqual(f_rects.page_count, 2)
+        assert f_rects.next_btn is not None
+        self._click(gui, f_rects.next_btn.center)
+        gui.draw()
+        f_p2 = gui._theme_dialog_rects()
+        self._click(gui, f_p2.option_rects[4].center)
+        self.assertEqual(gui.theme.palette.name, "Four-Color Pro")
+        self._click(gui, f_p2.close_btn.center)
+        self.assertIsNone(gui._theme_menu_page)
+
+        # Verify strict separation: even with a 15-card stack at 1000x540,
+        # cards never spill off felt_rect or overlap the bottom dock HUD.
+        gui.win_width, gui.win_height = 1000, 540
+        gui.screen = pygame.display.set_mode((1000, 540))
+        gui.board.tableau[6] = [
+            Card(Suit.SPADES, Rank.KING, face_up=(i >= 6)) for i in range(15)
+        ]
+        min_lay = gui._layout()
+        bottom_card_y = gui.tableau_positions(6)[-1][1] + gui.card_h
+        self.assertLessEqual(bottom_card_y, min_lay.felt_rect.bottom)
+        self.assertLess(bottom_card_y, min_lay.dock_box.top)
+
+        # Verify Hint arc and Rules modal from compact dock
+        self._click(gui, min_lay.dock_btns["hint"].center)
+        self.assertIsNotNone(gui._hint_rects)
+        self.assertGreater(gui._hint_timer, 0.0)
+        gui.draw()
+        gui.update(3.0)
+        self.assertIsNone(gui._hint_rects)
+
+        gui.timer.start()
+        gui.update(10.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 10.0)
+        self._click(gui, min_lay.dock_btns["rules"].center)
+        self.assertTrue(gui._show_rules_modal)
+        gui.draw()
+        gui.update(25.0)
+        self.assertAlmostEqual(gui.timer.elapsed, 10.0)
+        _, rules_close = gui._rules_dialog_rects()
+        self._click(gui, rules_close.center)
+        self.assertFalse(gui._show_rules_modal)
+
+    def test_hint_finds_buried_foundation_expose_and_stops_dead_stock(
+        self,
+    ) -> None:
+        """Hint highlights foundation-unblocking stack and ends dead stock."""
+        sm = {
+            "S": Suit.SPADES,
+            "H": Suit.HEARTS,
+            "D": Suit.DIAMONDS,
+            "C": Suit.CLUBS,
+        }
+        rm = {
+            "A": 1,
+            "2": 2,
+            "3": 3,
+            "4": 4,
+            "5": 5,
+            "6": 6,
+            "7": 7,
+            "8": 8,
+            "9": 9,
+            "10": 10,
+            "J": 11,
+            "Q": 12,
+            "K": 13,
+        }
+
+        def mk(spec: str) -> list[Card]:
+            return [
+                Card(Suit.CLUBS, Rank.ACE, False)
+                if tok == "##"
+                else Card(sm[tok[-1]], Rank(rm[tok[:-1]]), True)
+                for tok in spec.split()
+            ]
+
+        board = Board(draw_count=1)
+        c_5c = Card(Suit.CLUBS, Rank.FIVE, False)
+        c_8d = Card(Suit.DIAMONDS, Rank.EIGHT, True)
+        board.stock = [c_5c]
+        board.waste = [c_8d]
+        board.foundations[Suit.HEARTS] = mk("AH 2H")
+        board.foundations[Suit.SPADES] = mk("AS 2S 3S")
+        board.tableau[0] = mk("KD QC JD 10S 9H 8C 7D 6C 5H 4S 3D 2C")
+        board.tableau[1] = mk("KC QD JS 10H 9S 8H")
+        board.tableau[2] = mk("## ## 6D 5S 4H 3C")
+        board.tableau[3] = mk("KS QH JC 10D")
+        board.tableau[4] = mk("KH QS JH 10C 9D 8S 7H")
+        board.tableau[5] = mk("## ## 5D 4C")
+        board.tableau[6] = mk("## ## ## ## 4D")
+
+        gui = SolitaireGUI(board=board)
+        # Simulate player having already seen both stock/waste cards earlier
+        sx, sy = gui.stock_pos
+        self._click(gui, (sx + 20, sy + 20))
+        gui.animations.update(1.0)
+
+        # Hint must point to [3D, 2C] (Col 0) -> 4C (Col 5), NOT stock refresh!
+        self.assertTrue(gui.trigger_hint())
+        assert gui._hint_rects is not None
+        src_r, dst_r = gui._hint_rects
+        self.assertEqual(src_r.x, gui.col_x(0))
+        self.assertEqual(dst_r.x, gui.col_x(5))
+
+        # Execute [3D, 2C] -> Col 5, then click exposed 4S -> Foundation S
+        p_3d = gui.tableau_positions(0)[10]
+        self._click(gui, (p_3d[0] + 15, p_3d[1] + 5))
+        gui.animations.update(1.0)
+        self.assertIsNone(gui.game_result)
+
+        p_4s = gui.tableau_positions(0)[-1]
+        self._click(gui, (p_4s[0] + 15, p_4s[1] + 15))
+        gui.animations.update(1.0)
+
+        # Since all stock cards were already seen and no moves remain, game
+        # stops immediately with 'loss' instead of endless stock refreshing!
+        self.assertTrue(gui.board.is_lost())
+        self.assertEqual(gui.game_result, "loss")
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ class ScoreTracker:
     def __init__(self) -> None:
         self.base_score: int = 0
         self.moves: int = 0
+        self.undos_used: int = 0
         self.recycle_count: int = 0
         self.final_score: int | None = None
         self.won_multiplier: float | None = None
@@ -118,6 +119,7 @@ class ScoreTracker:
         """Clear score, move count, recycle count, and undo history."""
         self.base_score = 0
         self.moves = 0
+        self.undos_used = 0
         self.recycle_count = 0
         self.final_score = None
         self.won_multiplier = None
@@ -236,6 +238,7 @@ class ScoreTracker:
         restored = max(0, old_score - step.applied_delta)
         new_score = max(0, restored - PENALTY_UNDO)
         self.base_score = new_score
+        self.undos_used += 1
         return new_score - old_score
 
     def record_redo(self, record: MoveRecord, draw_count: int = 1) -> int:
@@ -272,6 +275,8 @@ class GameSession:
         self.current_draw_count: int = 1
         self.rounds_played: int = 0
         self.rounds_won: int = 0
+        self.current_streak: int = 0
+        self.best_streak: int = 0
         self.best_score: int = 0
         self.best_time: float | None = None
         self.total_score: int = 0
@@ -284,6 +289,7 @@ class GameSession:
         """Record an active non-winning round before starting another deal."""
         if not self._round_active or self._round_won_recorded:
             return
+        self.current_streak = 0
         pts = self.scorer.base_score
         self.total_score += pts
         self.history.append(
@@ -338,6 +344,9 @@ class GameSession:
         if not self._round_won_recorded:
             self._round_won_recorded = True
             self.rounds_won += 1
+            self.current_streak += 1
+            if self.current_streak > self.best_streak:
+                self.best_streak = self.current_streak
             self.total_score += final_pts
             if final_pts > self.best_score:
                 self.best_score = final_pts
@@ -361,6 +370,8 @@ class GameSession:
         """Clear all accumulated session statistics while keeping the deal."""
         self.rounds_played = 0
         self.rounds_won = 0
+        self.current_streak = 0
+        self.best_streak = 0
         self.best_score = 0
         self.best_time = None
         self.total_score = 0
@@ -379,9 +390,22 @@ class GameSession:
     @property
     def formatted_best_time(self) -> str:
         """Return fastest winning time formatted as MM:SS, or --:--."""
-        if self.best_time is None:
+        return self._format_duration(self.best_time)
+
+    @property
+    def formatted_avg_time(self) -> str:
+        """Return average winning round duration formatted as MM:SS."""
+        wins = [item.elapsed for item in self.history if item.won]
+        if not wins:
             return "--:--"
-        total_seconds = max(0, int(self.best_time))
+        return self._format_duration(sum(wins) / len(wins))
+
+    @staticmethod
+    def _format_duration(seconds_val: float | None) -> str:
+        """Format optional elapsed seconds as MM:SS (or --:-- if None)."""
+        if seconds_val is None:
+            return "--:--"
+        total_seconds = max(0, int(seconds_val))
         minutes, seconds = divmod(total_seconds, 60)
         if minutes >= 60:
             hours, minutes = divmod(minutes, 60)

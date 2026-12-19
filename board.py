@@ -29,6 +29,17 @@ class MoveKind(Enum):
 
 
 @dataclass(frozen=True)
+class ProductiveHint:
+    """Describes a concrete progress-making move on the board."""
+
+    kind: str
+    src_col: int = -1
+    card_idx: int = -1
+    dst_col: int = -1
+    suit: Suit | None = None
+
+
+@dataclass(frozen=True)
 class MoveRecord:
     """Immutable delta describing one executed board move."""
 
@@ -600,15 +611,98 @@ class Board:
 
         return reachable
 
-    def has_productive_moves(self) -> bool:
-        """Return True if at least one progress-making move remains."""
-        # 1. Any tableau card can move up to its foundation
-        for col in range(TABLEAU_COLUMNS):
-            if self.can_move_tableau_to_foundation(col):
+    def _exposed_card_unlocks_move(
+        self,
+        src_col: int,
+        dst_col: int,
+        exposed: Card,
+    ) -> bool:
+        """Check if uncovering exposed on src_col unlocks progress."""
+        pile = self.foundations[exposed.suit]
+        if can_move_to_foundation(exposed, exposed.suit, pile):
+            return True
+
+        target = [exposed]
+        if self.waste:
+            w_top = Card(self.waste[-1].suit, self.waste[-1].rank, True)
+            if not any(
+                self.can_move_waste_to_tableau(c)
+                for c in range(TABLEAU_COLUMNS)
+            ) and can_move_to_tableau([w_top], target):
                 return True
 
-        # 2. Any tableau move reveals a hidden card, frees a column, or
-        #    exposes a card that can immediately move to a foundation
+        for other in range(TABLEAU_COLUMNS):
+            if other in (src_col, dst_col):
+                continue
+            o_col = self.tableau[other]
+            if not o_col:
+                continue
+            o_first = next(
+                (i for i, c in enumerate(o_col) if c.face_up), len(o_col)
+            )
+            if o_first >= len(o_col):
+                continue
+            if o_first == 0 and not self.tableau[src_col]:
+                continue
+            already_movable = any(
+                self.can_move_tableau_to_tableau(other, o_first, c)
+                and (o_first > 0 or bool(self.tableau[c]))
+                for c in range(TABLEAU_COLUMNS)
+            )
+            if not already_movable and can_move_to_tableau(
+                o_col[o_first:], target
+            ):
+                return True
+        return False
+
+    def is_tableau_move_productive(
+        self,
+        src_col: int,
+        card_idx: int,
+        dst_col: int,
+    ) -> bool:
+        """Return True if moving src_col[card_idx:] -> dst_col progresses."""
+        if not self.can_move_tableau_to_tableau(src_col, card_idx, dst_col):
+            return False
+        column = self.tableau[src_col]
+        first_up = next(
+            (i for i, card in enumerate(column) if card.face_up),
+            len(column),
+        )
+        if card_idx == first_up:
+            return first_up > 0 or bool(self.tableau[dst_col])
+        if card_idx > first_up:
+            return self._exposed_card_unlocks_move(
+                src_col, dst_col, column[card_idx - 1]
+            )
+        return False
+
+    def find_productive_hint(
+        self,
+        *,
+        foundation_only: bool = False,
+    ) -> ProductiveHint | None:
+        """Return the highest-priority progress-making move, or None."""
+        # 1. Tableau -> Foundation
+        for col in range(TABLEAU_COLUMNS):
+            if self.can_move_tableau_to_foundation(col):
+                return ProductiveHint(
+                    kind="tableau_to_foundation",
+                    src_col=col,
+                    suit=self.tableau[col][-1].suit,
+                )
+
+        # 2. Current Waste top -> Foundation
+        if self.can_move_waste_to_foundation():
+            return ProductiveHint(
+                kind="waste_to_foundation",
+                suit=self.waste[-1].suit,
+            )
+
+        if foundation_only:
+            return None
+
+        # 3a. Tableau -> Tableau that flips a hidden card or frees a column
         for src in range(TABLEAU_COLUMNS):
             column = self.tableau[src]
             if not column:
@@ -617,32 +711,75 @@ class Board:
                 (i for i, card in enumerate(column) if card.face_up),
                 len(column),
             )
-            for idx in range(first_up, len(column)):
-                for dst in range(TABLEAU_COLUMNS):
-                    if not self.can_move_tableau_to_tableau(src, idx, dst):
-                        continue
-                    if idx == first_up:
-                        if first_up > 0 or bool(self.tableau[dst]):
-                            return True
-                    else:
-                        exposed = column[idx - 1]
-                        pile = self.foundations[exposed.suit]
-                        if can_move_to_foundation(exposed, exposed.suit, pile):
-                            return True
+            if first_up >= len(column):
+                continue
+            for dst in range(TABLEAU_COLUMNS):
+                if self.can_move_tableau_to_tableau(src, first_up, dst) and (
+                    first_up > 0 or bool(self.tableau[dst])
+                ):
+                    return ProductiveHint(
+                        kind="tableau_to_tableau",
+                        src_col=src,
+                        card_idx=first_up,
+                        dst_col=dst,
+                    )
 
-        # 3. Any reachable stock/waste card can play to foundation or tableau
+        # 3b. Tableau -> Tableau sub-stack move that unblocks foundation/card
+        for src in range(TABLEAU_COLUMNS):
+            column = self.tableau[src]
+            if not column:
+                continue
+            first_up = next(
+                (i for i, card in enumerate(column) if card.face_up),
+                len(column),
+            )
+            for idx in range(first_up + 1, len(column)):
+                exposed = column[idx - 1]
+                for dst in range(TABLEAU_COLUMNS):
+                    if self.can_move_tableau_to_tableau(
+                        src, idx, dst
+                    ) and self._exposed_card_unlocks_move(src, dst, exposed):
+                        return ProductiveHint(
+                            kind="tableau_to_tableau",
+                            src_col=src,
+                            card_idx=idx,
+                            dst_col=dst,
+                        )
+
+        # 4. Current Waste top -> Tableau
+        if self.waste:
+            for dst in range(TABLEAU_COLUMNS):
+                if self.can_move_waste_to_tableau(dst):
+                    return ProductiveHint(
+                        kind="waste_to_tableau",
+                        dst_col=dst,
+                    )
+
+        # 5. Another reachable Stock/Waste card can play via drawing/cycling
         for card in self._reachable_stock_waste_cards():
             probe = Card(card.suit, card.rank, face_up=True)
             if can_move_to_foundation(
                 probe, probe.suit, self.foundations[probe.suit]
             ):
-                return True
+                return ProductiveHint(kind="stock_draw")
             for col in range(TABLEAU_COLUMNS):
                 if can_move_to_tableau([probe], self.tableau[col]):
-                    return True
+                    return ProductiveHint(kind="stock_draw")
 
-        # 4. Pulling card(s) from foundation to tableau unlocks progress
-        return self._has_foundation_unlock()
+        # 6. Pulling card(s) from foundation to tableau unlocks progress
+        unlock = self._find_foundation_unlock()
+        if unlock is not None:
+            suit, dst = unlock
+            return ProductiveHint(
+                kind="foundation_to_tableau",
+                dst_col=dst,
+                suit=suit,
+            )
+        return None
+
+    def has_productive_moves(self) -> bool:
+        """Return True if at least one progress-making move remains."""
+        return self.find_productive_hint() is not None
 
     def _pulled_card_unlocks_progress(
         self,
@@ -694,13 +831,13 @@ class Board:
 
         return False
 
-    def _has_foundation_unlock(self) -> bool:
-        """Check if pulling foundation card(s) down unlocks a valid move."""
+    def _find_foundation_unlock(self) -> tuple[Suit, int] | None:
+        """Return first (suit, dst_col) foundation pull that unlocks moves."""
         heights: dict[Suit, int] = {
             suit: len(pile) for suit, pile in self.foundations.items()
         }
         if all(height < int(Rank.TWO) for height in heights.values()):
-            return False
+            return None
 
         tops: list[Card | None] = [
             col[-1] if col else None for col in self.tableau
@@ -713,9 +850,9 @@ class Board:
             ]
         ] = set()
 
-        def search(total_pulled: int) -> bool:
+        def search(total_pulled: int) -> tuple[Suit, int] | None:
             if total_pulled >= 4:
-                return False
+                return None
             state_key = (
                 tuple(heights[suit] for suit in Suit),
                 tuple(
@@ -724,7 +861,7 @@ class Board:
                 ),
             )
             if state_key in visited:
-                return False
+                return None
             visited.add(state_key)
 
             for suit in Suit:
@@ -745,17 +882,21 @@ class Board:
 
                     unlocked = self._pulled_card_unlocks_progress(
                         pulled, dst, heights, pulled_on_col, new_total
-                    ) or search(new_total)
+                    ) or (search(new_total) is not None)
 
                     pulled_on_col[dst] -= 1
                     tops[dst] = top_card
                     heights[suit] += 1
 
                     if unlocked:
-                        return True
-            return False
+                        return (suit, dst)
+            return None
 
         return search(0)
+
+    def _has_foundation_unlock(self) -> bool:
+        """Check if pulling foundation card(s) down unlocks a valid move."""
+        return self._find_foundation_unlock() is not None
 
     def is_lost(self) -> bool:
         """Return True when the board is active, not won, and deadlocked."""

@@ -1,7 +1,9 @@
 """Interactive Pygame board view with click auto-move and drag-and-drop."""
 
+import ctypes
 from dataclasses import dataclass
 import math
+import os
 
 import pygame
 
@@ -13,14 +15,20 @@ from board import (
     MoveKind,
     MoveRecord,
 )
+from bomba_ui import (
+    GOLD_LIGHT,
+    GOLD_SPECULAR,
+    TEXT_CREAM,
+    TEXT_MIST,
+    BombaLayout,
+    BombaUI,
+    ThemeMenuRects,
+)
 from card import Card, Suit
 from card_renderer import CardRenderer
 from rules import is_valid_tableau_sequence
 from scoring import GameSession, GameTimer, ScoreTracker
 from theme import (
-    CARD_HEIGHT,
-    CARD_RADIUS,
-    CARD_WIDTH,
     FACE_DOWN_OFFSET,
     FACE_UP_OFFSET,
     FPS,
@@ -39,11 +47,121 @@ AUTO_COMPLETE_INTERVAL = 0.065
 AUTO_COMPLETE_FLIGHT = 0.30
 AUTO_COMPLETE_ARC = 28.0
 FOUNDATION_PULSE_TIME = 0.22
-TOP_BAR_HEIGHT = 42
-BOTTOM_BAR_HEIGHT = 48
 UNDO_REDO_DURATION = 0.16
-WASTE_FAN_OFFSET = 36
 STOCK_DRAW_STAGGER = 0.035
+HINT_DISPLAY_DURATION = 2.4
+
+
+def _get_work_area() -> tuple[int, int, int, int]:
+    """Return Windows desktop work area (left, top, right, bottom)."""
+    if os.name == "nt":
+        try:
+            work = (ctypes.c_long * 4)()
+            if ctypes.windll.user32.SystemParametersInfoW(
+                48, 0, ctypes.byref(work), 0
+            ):
+                return (work[0], work[1], work[2], work[3])
+        except Exception:
+            pass
+    return (0, 0, WINDOW_WIDTH, WINDOW_HEIGHT + 48)
+
+
+def _default_restored_size() -> tuple[int, int]:
+    """Return a comfortable centered windowed size inside the work area."""
+    wl, wt, wr, wb = _get_work_area()
+    work_w = max(MIN_WINDOW_WIDTH, wr - wl)
+    work_h = max(MIN_WINDOW_HEIGHT, wb - wt)
+    max_w = max(MIN_WINDOW_WIDTH, work_w - 80)
+    max_h = max(MIN_WINDOW_HEIGHT, work_h - 76)
+    target_w = max(MIN_WINDOW_WIDTH, min(max_w, int(work_w * 0.82)))
+    target_h = max(MIN_WINDOW_HEIGHT, min(max_h, int(work_h * 0.80)))
+    return (target_w, target_h)
+
+
+def _center_window_in_work_area() -> None:
+    """Center the outer Win32 window frame strictly inside the work area."""
+    if os.name != "nt" or os.environ.get("SDL_VIDEODRIVER") == "dummy":
+        return
+    try:
+        u32 = ctypes.windll.user32
+        hwnd = pygame.display.get_wm_info().get("window")
+        if not hwnd:
+            return
+        wl, wt, wr, wb = _get_work_area()
+        rect = (ctypes.c_long * 4)()
+        if u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            outer_w = rect[2] - rect[0]
+            outer_h = rect[3] - rect[1]
+            nx = wl + max(0, ((wr - wl) - outer_w) // 2)
+            ny = wt + max(0, ((wb - wt) - outer_h) // 2)
+            u32.SetWindowPos(hwnd, 0, nx, ny, 0, 0, 0x0005)
+    except Exception:
+        pass
+
+
+def _is_window_maximized() -> bool:
+    """Return True if the Win32 window currently has WS_MAXIMIZE state."""
+    if os.name != "nt" or os.environ.get("SDL_VIDEODRIVER") == "dummy":
+        return False
+    try:
+        hwnd = pygame.display.get_wm_info().get("window")
+        if hwnd:
+            return bool(ctypes.windll.user32.IsZoomed(hwnd))
+    except Exception:
+        pass
+    return False
+
+
+def _init_display_window() -> tuple[
+    pygame.Surface, int, int, tuple[int, int]
+]:
+    """Create a centered resizable window, then maximize cleanly on launch."""
+    headless = os.environ.get("SDL_VIDEODRIVER") == "dummy"
+    if not headless and os.name == "nt":
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    pygame.init()
+    pygame.display.set_caption(
+        "Solitaire • Royal Archives — A 'Bomba' Production"
+    )
+
+    if headless:
+        screen = pygame.display.set_mode(
+            (WINDOW_WIDTH, WINDOW_HEIGHT),
+            pygame.RESIZABLE,
+        )
+        return (
+            screen,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+        )
+
+    restored_w, restored_h = _default_restored_size()
+    screen = pygame.display.set_mode(
+        (restored_w, restored_h), pygame.RESIZABLE
+    )
+    _center_window_in_work_area()
+
+    win_w, win_h = restored_w, restored_h
+    if os.name == "nt":
+        try:
+            hwnd = pygame.display.get_wm_info().get("window")
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 3)
+                pygame.event.pump()
+                surf = pygame.display.get_surface()
+                if surf is not None:
+                    screen = surf
+                aw, ah = screen.get_size()
+                if aw >= MIN_WINDOW_WIDTH and ah >= MIN_WINDOW_HEIGHT:
+                    win_w, win_h = aw, ah
+        except Exception:
+            pass
+    return (screen, win_w, win_h, (restored_w, restored_h))
 
 
 @dataclass(frozen=True)
@@ -53,6 +171,7 @@ class _UiState:
     unseen_stock_cards: int
     stock_exhausted: bool
     auto_complete_dismissed: bool
+    seen_stock_ids: frozenset[int]
 
 
 @dataclass
@@ -72,19 +191,19 @@ class SolitaireGUI:
     """Main Pygame window handling rendering, moves, and end-of-game UI."""
 
     def __init__(self, board: Board | None = None) -> None:
-        pygame.init()
-        pygame.display.set_caption("Solitaire")
-        self.win_width: int = WINDOW_WIDTH
-        self.win_height: int = WINDOW_HEIGHT
-        self.screen = pygame.display.set_mode(
-            (self.win_width, self.win_height),
-            pygame.RESIZABLE,
-        )
+        (
+            self.screen,
+            self.win_width,
+            self.win_height,
+            self._windowed_size,
+        ) = _init_display_window()
+        self._is_fullscreen: bool = False
         self.clock = pygame.time.Clock()
 
         self.board = board if board is not None else Board()
         self.theme = ThemeManager()
         self.renderer = CardRenderer(self.theme)
+        self.chrome = BombaUI()
         self.animations = AnimationManager()
 
         self._hud_font = pygame.font.SysFont("segoeui", 14)
@@ -112,12 +231,20 @@ class SolitaireGUI:
         }
         self._unseen_stock_cards: int = 0
         self._stock_exhausted: bool = False
+        self._seen_stock_ids: set[int] = {
+            id(c) for c in self.board.waste
+        }
         self._ui_undo_stack: list[_UiState] = []
         self._ui_redo_stack: list[_UiState] = []
         self._loss_suppressed: bool = False
         self._pressed_ui_btn: str | None = None
         self._pending_draw_count: int | None = None
         self._show_session_modal: bool = False
+        self._show_rules_modal: bool = False
+        self._theme_menu_page: str | None = None
+        self._theme_subpage: int = 0
+        self._hint_rects: tuple[pygame.Rect, pygame.Rect] | None = None
+        self._hint_timer: float = 0.0
         self.timer = GameTimer()
         self.scorer = ScoreTracker()
         self.session = GameSession(self.timer, self.scorer)
@@ -128,34 +255,78 @@ class SolitaireGUI:
         self._reset_stock_cycle()
         self._refresh_game_result()
 
+    def toggle_fullscreen(self) -> None:
+        """Toggle fullscreen; exiting restores a centered resizable window."""
+        if os.environ.get("SDL_VIDEODRIVER") == "dummy":
+            return
+        self._is_fullscreen = not self._is_fullscreen
+        if self._is_fullscreen:
+            if not _is_window_maximized():
+                wl, wt, wr, wb = _get_work_area()
+                max_w = max(MIN_WINDOW_WIDTH, (wr - wl) - 80)
+                max_h = max(MIN_WINDOW_HEIGHT, (wb - wt) - 76)
+                if self.win_width <= max_w and self.win_height <= max_h:
+                    self._windowed_size = (self.win_width, self.win_height)
+            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            wl, wt, wr, wb = _get_work_area()
+            max_w = max(MIN_WINDOW_WIDTH, (wr - wl) - 80)
+            max_h = max(MIN_WINDOW_HEIGHT, (wb - wt) - 76)
+            rw = max(MIN_WINDOW_WIDTH, min(max_w, self._windowed_size[0]))
+            rh = max(MIN_WINDOW_HEIGHT, min(max_h, self._windowed_size[1]))
+            self._windowed_size = (rw, rh)
+            self.screen = pygame.display.set_mode((rw, rh), pygame.RESIZABLE)
+            _center_window_in_work_area()
+        self.win_width, self.win_height = self.screen.get_size()
+        self.hovered = None
+        self.renderer.invalidate_background()
+
+    def _layout(self) -> BombaLayout:
+        """Compute current responsive 3D Bomba Royal Archives rectangles."""
+        lay = self.chrome.compute_layout(self.win_width, self.win_height)
+        self.renderer.set_card_size(lay.card_w, lay.card_h)
+        return lay
+
+    @property
+    def card_w(self) -> int:
+        """Return active dynamically scaled card width in pixels."""
+        return self.renderer.card_w
+
+    @property
+    def card_h(self) -> int:
+        """Return active dynamically scaled card height in pixels."""
+        return self.renderer.card_h
+
     def _grid_metrics(self) -> tuple[int, float]:
-        """Return (left_margin, col_gap) safely inside all table frames."""
-        side_pad = max(76, int(round(self.win_width * 0.105)))
-        usable_w = max(
-            7 * CARD_WIDTH + 6 * MIN_COL_GAP,
-            self.win_width - 2 * side_pad,
-        )
-        raw_gap = (usable_w - 7 * CARD_WIDTH) / 6.0
+        """Return (left_margin, col_gap) strictly inside the 3D velvet well."""
+        layout = self._layout()
+        cw = layout.card_w
+        felt = layout.felt_rect
+        felt_target = max(7 * cw + 6 * MIN_COL_GAP, int(felt.width * 0.90))
+        usable_w = min(felt.width, felt_target)
+        raw_gap = (usable_w - 7 * cw) / 6.0
         col_gap = min(max(raw_gap, float(MIN_COL_GAP)), float(MAX_COL_GAP))
-        total_w = int(round(7 * CARD_WIDTH + 6 * col_gap))
-        left_margin = max(24, (self.win_width - total_w) // 2)
+        total_w = int(round(7 * cw + 6 * col_gap))
+        left_margin = max(felt.left, felt.centerx - total_w // 2)
         return (left_margin, col_gap)
 
     def col_x(self, col_index: int) -> int:
         """Return the screen x-coordinate for grid column col_index (0..6)."""
         left_margin, col_gap = self._grid_metrics()
-        return int(round(left_margin + col_index * (CARD_WIDTH + col_gap)))
+        cw = self.card_w
+        return int(round(left_margin + col_index * (cw + col_gap)))
 
     @property
     def top_margin(self) -> int:
-        """Return vertical top margin clear of wood rails and gold trims."""
-        return max(74, int(round(self.win_height * 0.122)))
+        """Return vertical top margin aligned to the sunken 3D velvet edge."""
+        return self._layout().felt_rect.top
 
     @property
     def tableau_top(self) -> int:
         """Return vertical y-coordinate where the seven tableau piles start."""
-        row_gap = max(26, int(round(self.win_height * 0.042)))
-        return self.top_margin + CARD_HEIGHT + row_gap
+        lay = self._layout()
+        row_gap = max(10, int(round(lay.felt_rect.height * 0.036)))
+        return lay.felt_rect.top + lay.card_h + row_gap
 
     @property
     def stock_pos(self) -> tuple[int, int]:
@@ -172,10 +343,9 @@ class SolitaireGUI:
         if not self.board.waste:
             return []
         wx, wy = self.waste_pos
+        step = max(14, int(round(self.card_w * 0.26)))
         fan_count = min(len(self.board.waste), self.board.draw_count)
-        return [
-            (wx + idx * WASTE_FAN_OFFSET, wy) for idx in range(fan_count)
-        ]
+        return [(wx + idx * step, wy) for idx in range(fan_count)]
 
     @property
     def waste_top_pos(self) -> tuple[int, int]:
@@ -194,27 +364,26 @@ class SolitaireGUI:
         if not column:
             return []
 
+        lay = self._layout()
         x = self.col_x(col_index)
         tab_top = self.tableau_top
         upper = column[:-1]
         down_count = sum(1 for card in upper if not card.face_up)
         up_count = len(upper) - down_count
 
-        bottom_reserve = max(
-            BOTTOM_BAR_HEIGHT + 18,
-            int(round(self.win_height * 0.095)),
-        )
         max_span = max(
-            80,
-            self.win_height - tab_top - CARD_HEIGHT - bottom_reserve,
+            18,
+            lay.felt_rect.bottom - tab_top - lay.card_h,
         )
-        down_step = float(FACE_DOWN_OFFSET)
-        up_step = float(FACE_UP_OFFSET)
+        scale_r = lay.card_h / 110.0
+        down_step = float(FACE_DOWN_OFFSET) * scale_r
+        up_step = float(FACE_UP_OFFSET) * scale_r
+        min_down = float(MIN_FACE_DOWN_OFFSET) * scale_r
 
         needed = down_count * down_step + up_count * up_step
         if needed > max_span and down_count > 0:
             target_down = (max_span - up_count * up_step) / down_count
-            down_step = max(float(MIN_FACE_DOWN_OFFSET), target_down)
+            down_step = max(min_down, target_down)
             needed = down_count * down_step + up_count * up_step
 
         if needed > max_span and needed > 0:
@@ -247,6 +416,9 @@ class SolitaireGUI:
         self._pressed_ui_btn = None
         self._pending_draw_count = None
         self._show_session_modal = False
+        self._show_rules_modal = False
+        self._theme_menu_page = None
+        self._clear_hint()
         self._initial_board_snapshot = None
         resolved_seed = self.session.begin_round(
             seed=seed,
@@ -255,6 +427,7 @@ class SolitaireGUI:
         for suit in Suit:
             self._foundation_pulses[suit] = 0.0
         self.board.deal_new_game(seed=resolved_seed)
+        self._seen_stock_ids = {id(c) for c in self.board.waste}
         self._reset_stock_cycle()
         self._refresh_game_result()
 
@@ -295,6 +468,8 @@ class SolitaireGUI:
             self._pressed_ui_btn = None
             self._pending_draw_count = None
             self._show_session_modal = False
+            self._show_rules_modal = False
+            self._clear_hint()
             self.session.begin_round(draw_count=self.board.draw_count)
             self.session.current_seed = None
             restored = self._initial_board_snapshot._clone()
@@ -303,23 +478,32 @@ class SolitaireGUI:
             self.board.waste = restored.waste
             self.board.foundations = restored.foundations
             self.board.tableau = restored.tableau
+            self._seen_stock_ids = {id(c) for c in self.board.waste}
             self._reset_stock_cycle()
             self._refresh_game_result()
             return True
         return False
 
+    def _has_unseen_stock(self) -> bool:
+        """Return True if any card in stock has never been flipped face-up."""
+        return any(
+            id(c) not in self._seen_stock_ids for c in self.board.stock
+        )
+
     def _reset_stock_cycle(self) -> None:
-        """Reset unseen stock/waste budget after a productive board move."""
-        stock_len = len(self.board.stock)
-        waste_len = len(self.board.waste)
-        draw_n = self.board.draw_count
-        if waste_len == 0:
-            self._unseen_stock_cards = stock_len
-        elif waste_len % draw_n != 0:
-            self._unseen_stock_cards = 2 * stock_len + waste_len
+        """Refresh unseen stock count and end immediately if already seen."""
+        self._seen_stock_ids.update(id(c) for c in self.board.waste)
+        self._unseen_stock_cards = sum(
+            1 for c in self.board.stock if id(c) not in self._seen_stock_ids
+        )
+        if (
+            self._unseen_stock_cards == 0
+            and bool(self._seen_stock_ids)
+            and self.board.is_lost()
+        ):
+            self._stock_exhausted = True
         else:
-            self._unseen_stock_cards = stock_len + max(0, waste_len - draw_n)
-        self._stock_exhausted = False
+            self._stock_exhausted = False
 
     def _refresh_game_result(self) -> None:
         """Update win/loss status after board state changes."""
@@ -360,6 +544,8 @@ class SolitaireGUI:
             and not self.show_auto_complete_prompt
             and self._pending_draw_count is None
             and not self._show_session_modal
+            and not self._show_rules_modal
+            and self._theme_menu_page is None
             and self.board.can_redo()
         )
 
@@ -382,6 +568,9 @@ class SolitaireGUI:
         self.hovered = None
         self._pressed_ui_btn = None
         self._show_session_modal = False
+        self._show_rules_modal = False
+        self._theme_menu_page = None
+        self._clear_hint()
         self._pending_draw_count = self.board.draw_count
 
     def confirm_new_deal_dialog(self) -> None:
@@ -399,6 +588,7 @@ class SolitaireGUI:
             unseen_stock_cards=self._unseen_stock_cards,
             stock_exhausted=self._stock_exhausted,
             auto_complete_dismissed=self.auto_complete_dismissed,
+            seen_stock_ids=frozenset(self._seen_stock_ids),
         )
 
     def _apply_ui_state(self, state: _UiState) -> None:
@@ -406,6 +596,7 @@ class SolitaireGUI:
         self._unseen_stock_cards = state.unseen_stock_cards
         self._stock_exhausted = state.stock_exhausted
         self.auto_complete_dismissed = state.auto_complete_dismissed
+        self._seen_stock_ids = set(state.seen_stock_ids)
 
     def _record_target_positions(
         self,
@@ -474,6 +665,7 @@ class SolitaireGUI:
 
         was_loss = self.game_result == "loss"
         self.animations.clear()
+        self._clear_hint()
         self._pointer_down = False
         self.dragging = False
         self.selected = None
@@ -529,6 +721,7 @@ class SolitaireGUI:
             return False
 
         self.animations.clear()
+        self._clear_hint()
         self._pointer_down = False
         self.dragging = False
         self.selected = None
@@ -582,55 +775,72 @@ class SolitaireGUI:
         return True
 
     def _bottom_bar_rects(self) -> dict[str, pygame.Rect]:
-        """Return screen rectangles for the bottom bar mouse buttons."""
-        btn_h = 32
-        btn_y = (
-            self.win_height
-            - BOTTOM_BAR_HEIGHT
-            + (BOTTOM_BAR_HEIGHT - btn_h) // 2
-        )
-        start_x = self.col_x(0)
-        undo_rect = pygame.Rect(start_x, btn_y, 98, btn_h)
-        redo_rect = pygame.Rect(undo_rect.right + 10, btn_y, 98, btn_h)
-        restart_rect = pygame.Rect(redo_rect.right + 12, btn_y, 102, btn_h)
-        deal_rect = pygame.Rect(restart_rect.right + 10, btn_y, 110, btn_h)
-        return {
-            "undo": undo_rect,
-            "redo": redo_rect,
-            "restart": restart_rect,
-            "new_deal": deal_rect,
-        }
-
-    def _top_bar_pill_rects(self) -> list[pygame.Rect]:
-        """Return the 5 centered top status bar pill rectangles."""
-        pill_w = 162
-        pill_h = 30
-        gap = 14
-        count = 5
-        total_w = count * pill_w + (count - 1) * gap
-        start_x = (self.win_width - total_w) // 2
-        pill_y = (TOP_BAR_HEIGHT - pill_h) // 2
-        return [
-            pygame.Rect(start_x + idx * (pill_w + gap), pill_y, pill_w, pill_h)
-            for idx in range(count)
-        ]
+        """Return screen rectangles for the bottom dock action buttons."""
+        return dict(self._layout().dock_btns)
 
     def _session_pill_rect(self) -> pygame.Rect:
-        """Return the clickable SESSION capsule rectangle in the top bar."""
-        return self._top_bar_pill_rects()[-1]
+        """Return the clickable STATISTICS dock button rectangle."""
+        return self._layout().dock_btns["statistics"]
+
+    def _theme_dialog_rects(self) -> ThemeMenuRects:
+        """Compute active 2-step Themes & Customization modal rectangles."""
+        page = self._theme_menu_page or "hub"
+        if page == "tables":
+            cnt = len(self.theme.backgrounds)
+        elif page == "backs":
+            cnt = len(self.theme.card_backs)
+        elif page == "faces":
+            cnt = len(self.theme.palettes)
+        else:
+            cnt = 3
+        rects = self.chrome.compute_theme_menu_rects(
+            self.win_width,
+            self.win_height,
+            page,
+            cnt,
+            subpage=self._theme_subpage,
+        )
+        self._theme_subpage = rects.subpage
+        return rects
+
+    def open_themes_menu(self) -> None:
+        """Open Step 1 (3 categories) of the Themes & Customization Menu."""
+        if self.auto_completing:
+            return
+        self._pointer_down = False
+        self.dragging = False
+        self.selected = None
+        self.hovered = None
+        self._pressed_ui_btn = None
+        self._show_session_modal = False
+        self._show_rules_modal = False
+        self._theme_menu_page = "hub"
+        self._theme_subpage = 0
+
+    def _rules_dialog_rects(self) -> tuple[pygame.Rect, pygame.Rect]:
+        """Return (dialog_box, close_btn) for the Game Rules Quick View."""
+        box = pygame.Rect(0, 0, 524, 344)
+        box.center = (self.win_width // 2, self.win_height // 2)
+        close_btn = pygame.Rect(0, 0, 168, 40)
+        close_btn.topleft = (
+            box.centerx - close_btn.width // 2,
+            box.bottom - 56,
+        )
+        return (box, close_btn)
 
     def _session_dialog_rects(
         self,
     ) -> tuple[pygame.Rect, pygame.Rect, pygame.Rect]:
         """Return (dialog_box, reset_btn, close_btn) for Session modal."""
-        box = pygame.Rect(0, 0, 492, 296)
+        bh = min(352, self.win_height - 36)
+        box = pygame.Rect(0, 0, min(536, self.win_width - 40), bh)
         box.center = (self.win_width // 2, self.win_height // 2)
-        reset_btn = pygame.Rect(0, 0, 168, 40)
-        close_btn = pygame.Rect(0, 0, 152, 40)
+        reset_btn = pygame.Rect(0, 0, 168, 38)
+        close_btn = pygame.Rect(0, 0, 152, 38)
         gap = 18
         total_w = reset_btn.width + gap + close_btn.width
         start_x = box.centerx - total_w // 2
-        btn_y = box.bottom - 56
+        btn_y = box.bottom - 50
         reset_btn.topleft = (start_x, btn_y)
         close_btn.topleft = (reset_btn.right + gap, btn_y)
         return (box, reset_btn, close_btn)
@@ -746,6 +956,126 @@ class SolitaireGUI:
         """Trigger a brief golden glow on suit's foundation pile."""
         self._foundation_pulses[suit] = FOUNDATION_PULSE_TIME
 
+    def _clear_hint(self) -> None:
+        """Clear any active golden move hint highlight and guide arc."""
+        self._hint_rects = None
+        self._hint_timer = 0.0
+
+    def _has_direct_foundation_move(self) -> bool:
+        """Return True if any exposed waste or tableau card fits foundation."""
+        if self.board.can_move_waste_to_foundation():
+            return True
+        return any(
+            self.board.can_move_tableau_to_foundation(col)
+            for col in range(TABLEAU_COLUMNS)
+        )
+
+    def _compute_hint_rects(
+        self,
+        *,
+        foundation_only: bool = False,
+    ) -> tuple[pygame.Rect, pygame.Rect] | None:
+        """Locate the highest-priority productive move (src_rect, dst_rect)."""
+        if self.game_result is not None or self.auto_completing:
+            return None
+        cw, ch = self.card_w, self.card_h
+        hint = self.board.find_productive_hint(
+            foundation_only=foundation_only
+        )
+
+        if hint is None:
+            if not foundation_only and self._has_unseen_stock():
+                sx, sy = self.stock_pos
+                wx, wy = self.waste_pos
+                return (
+                    pygame.Rect(sx, sy, cw, ch),
+                    pygame.Rect(wx, wy, cw, ch),
+                )
+            return None
+
+        if hint.kind == "tableau_to_foundation" and hint.suit is not None:
+            sx, sy = self.tableau_positions(hint.src_col)[-1]
+            fx, fy = self.foundation_pos(hint.suit)
+            return (
+                pygame.Rect(sx, sy, cw, ch),
+                pygame.Rect(fx, fy, cw, ch),
+            )
+
+        if hint.kind == "waste_to_foundation" and hint.suit is not None:
+            wx, wy = self.waste_top_pos
+            fx, fy = self.foundation_pos(hint.suit)
+            return (
+                pygame.Rect(wx, wy, cw, ch),
+                pygame.Rect(fx, fy, cw, ch),
+            )
+
+        if hint.kind == "tableau_to_tableau":
+            positions = self.tableau_positions(hint.src_col)
+            sx, sy = positions[hint.card_idx]
+            sh = (positions[-1][1] - sy) + ch
+            dst_pos = self.tableau_positions(hint.dst_col)
+            dx, dy = (
+                dst_pos[-1]
+                if dst_pos
+                else (self.col_x(hint.dst_col), self.tableau_top)
+            )
+            return (
+                pygame.Rect(sx, sy, cw, sh),
+                pygame.Rect(dx, dy, cw, ch),
+            )
+
+        if hint.kind == "waste_to_tableau":
+            wx, wy = self.waste_top_pos
+            dst_pos = self.tableau_positions(hint.dst_col)
+            dx, dy = (
+                dst_pos[-1]
+                if dst_pos
+                else (self.col_x(hint.dst_col), self.tableau_top)
+            )
+            return (
+                pygame.Rect(wx, wy, cw, ch),
+                pygame.Rect(dx, dy, cw, ch),
+            )
+
+        if hint.kind == "foundation_to_tableau" and hint.suit is not None:
+            fx, fy = self.foundation_pos(hint.suit)
+            dst_pos = self.tableau_positions(hint.dst_col)
+            dx, dy = (
+                dst_pos[-1]
+                if dst_pos
+                else (self.col_x(hint.dst_col), self.tableau_top)
+            )
+            return (
+                pygame.Rect(fx, fy, cw, ch),
+                pygame.Rect(dx, dy, cw, ch),
+            )
+
+        if hint.kind == "stock_draw":
+            sx, sy = self.stock_pos
+            wx, wy = self.waste_pos
+            return (
+                pygame.Rect(sx, sy, cw, ch),
+                pygame.Rect(wx, wy, cw, ch),
+            )
+        return None
+
+    def trigger_hint(self, *, foundation_only: bool = False) -> bool:
+        """Activate a golden glow and curved guide arc for the best move."""
+        found = self._compute_hint_rects(foundation_only=foundation_only)
+        if found is None:
+            if (
+                not foundation_only
+                and self.board.is_lost()
+                and not self._has_unseen_stock()
+            ):
+                self._loss_suppressed = False
+                self._stock_exhausted = True
+                self._refresh_game_result()
+            return False
+        self._hint_rects = found
+        self._hint_timer = HINT_DISPLAY_DURATION
+        return True
+
     def start_auto_complete(self) -> bool:
         """Begin cascading all remaining revealed cards to foundations."""
         if not self.board.can_auto_complete() or self.auto_completing:
@@ -836,6 +1166,10 @@ class SolitaireGUI:
                 self._foundation_pulses[suit] = max(
                     0.0, self._foundation_pulses[suit] - dt
                 )
+        if self._hint_timer > 0.0:
+            self._hint_timer = max(0.0, self._hint_timer - dt)
+            if self._hint_timer == 0.0:
+                self._hint_rects = None
 
         if self.auto_completing:
             self._auto_complete_timer -= dt
@@ -846,6 +1180,8 @@ class SolitaireGUI:
         modal_paused = (
             self._pending_draw_count is not None
             or self._show_session_modal
+            or self._show_rules_modal
+            or self._theme_menu_page is not None
             or self.show_auto_complete_prompt
             or self.auto_completing
             or self.game_result is not None
@@ -858,9 +1194,14 @@ class SolitaireGUI:
 
     def hit_test(self, pos: tuple[int, int]) -> Selection | None:
         """Identify the topmost selectable card, stack, or stock at pos."""
+        layout = self._layout()
+        felt = layout.felt_rect
+        cw, ch = layout.card_w, layout.card_h
         if (
-            pos[1] < TOP_BAR_HEIGHT
-            or pos[1] >= self.win_height - BOTTOM_BAR_HEIGHT
+            pos[1] < felt.top - 6
+            or pos[1] >= felt.bottom + 8
+            or pos[0] < felt.left - 8
+            or pos[0] > felt.right + 8
         ):
             return None
 
@@ -870,17 +1211,17 @@ class SolitaireGUI:
             for card_idx in range(len(column) - 1, -1, -1):
                 cx, cy = positions[card_idx]
                 if card_idx == len(column) - 1:
-                    hit_h = CARD_HEIGHT
+                    hit_h = ch
                 else:
                     hit_h = positions[card_idx + 1][1] - cy
-                card_rect = pygame.Rect(cx, cy, CARD_WIDTH, hit_h)
+                card_rect = pygame.Rect(cx, cy, cw, hit_h)
                 if card_rect.collidepoint(pos):
                     sub_stack = list(column[card_idx:])
                     if not is_valid_tableau_sequence(sub_stack):
                         return None
                     last_y = positions[-1][1]
                     stack_rect = pygame.Rect(
-                        cx, cy, CARD_WIDTH, (last_y - cy) + CARD_HEIGHT
+                        cx, cy, cw, (last_y - cy) + ch
                     )
                     return Selection(
                         zone="tableau",
@@ -892,7 +1233,7 @@ class SolitaireGUI:
                     )
 
         wx, wy = self.waste_top_pos
-        waste_rect = pygame.Rect(wx, wy, CARD_WIDTH, CARD_HEIGHT)
+        waste_rect = pygame.Rect(wx, wy, cw, ch)
         if self.board.waste and waste_rect.collidepoint(pos):
             return Selection(
                 zone="waste",
@@ -903,7 +1244,7 @@ class SolitaireGUI:
 
         for suit in Suit:
             fx, fy = self.foundation_pos(suit)
-            f_rect = pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
+            f_rect = pygame.Rect(fx, fy, cw, ch)
             pile = self.board.foundations[suit]
             if pile and f_rect.collidepoint(pos):
                 return Selection(
@@ -915,7 +1256,7 @@ class SolitaireGUI:
                 )
 
         sx, sy = self.stock_pos
-        stock_rect = pygame.Rect(sx, sy, CARD_WIDTH, CARD_HEIGHT)
+        stock_rect = pygame.Rect(sx, sy, cw, ch)
         if self.board.can_draw_stock() and stock_rect.collidepoint(pos):
             return Selection(
                 zone="stock",
@@ -932,36 +1273,99 @@ class SolitaireGUI:
             return False
 
         if event.type == pygame.VIDEORESIZE:
-            self.win_width = max(MIN_WINDOW_WIDTH, event.w)
-            self.win_height = max(MIN_WINDOW_HEIGHT, event.h)
-            self.screen = pygame.display.set_mode(
-                (self.win_width, self.win_height),
-                pygame.RESIZABLE,
-            )
+            if self._is_fullscreen:
+                surf = pygame.display.get_surface()
+                if surf is not None:
+                    self.screen = surf
+                    self.win_width, self.win_height = surf.get_size()
+                self.renderer.invalidate_background()
+                return True
+
+            clamped_w = max(MIN_WINDOW_WIDTH, event.w)
+            clamped_h = max(MIN_WINDOW_HEIGHT, event.h)
+            self.win_width = clamped_w
+            self.win_height = clamped_h
+            surf = pygame.display.get_surface()
+            if (
+                clamped_w != event.w
+                or clamped_h != event.h
+                or surf is None
+                or surf.get_size() != (clamped_w, clamped_h)
+            ):
+                self.screen = pygame.display.set_mode(
+                    (clamped_w, clamped_h),
+                    pygame.RESIZABLE,
+                )
+            else:
+                self.screen = surf
+
+            if not _is_window_maximized():
+                wl, wt, wr, wb = _get_work_area()
+                if (
+                    clamped_w <= (wr - wl) - 60
+                    and clamped_h <= (wb - wt) - 60
+                ):
+                    self._windowed_size = (clamped_w, clamped_h)
+            self.hovered = None
             self.renderer.invalidate_background()
             return True
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
+                if self._theme_menu_page is not None:
+                    if self._theme_menu_page != "hub":
+                        self._theme_menu_page = "hub"
+                    else:
+                        self._theme_menu_page = None
+                    return True
+                if self._show_rules_modal:
+                    self._show_rules_modal = False
+                    return True
                 if self._show_session_modal:
                     self._show_session_modal = False
+                    return True
+                if self._is_fullscreen:
+                    self.toggle_fullscreen()
                     return True
                 return False
             if event.key == pygame.K_n:
                 if not self.auto_completing:
                     self.open_new_deal_dialog()
+            elif event.key == pygame.K_t:
+                if (
+                    not self.auto_completing
+                    and self._pending_draw_count is None
+                ):
+                    if self._theme_menu_page is None:
+                        self.open_themes_menu()
+                    else:
+                        self._theme_menu_page = None
             elif event.key == pygame.K_r:
                 if (
                     not self.auto_completing
                     and self._pending_draw_count is None
                     and not self._show_session_modal
+                    and not self._show_rules_modal
+                    and self._theme_menu_page is None
                 ):
                     self.restart_current_deal()
+            elif event.key == pygame.K_h:
+                if (
+                    self.game_result is None
+                    and not self.auto_completing
+                    and self._pending_draw_count is None
+                    and not self._show_session_modal
+                    and not self._show_rules_modal
+                    and self._theme_menu_page is None
+                ):
+                    self.trigger_hint()
             elif event.key == pygame.K_s:
                 if (
                     not self.auto_completing
                     and self._pending_draw_count is None
                 ):
+                    self._show_rules_modal = False
+                    self._theme_menu_page = None
                     self._show_session_modal = not self._show_session_modal
                     self._pressed_ui_btn = None
             elif event.key == pygame.K_a:
@@ -970,6 +1374,8 @@ class SolitaireGUI:
                     and not self.auto_completing
                     and self._pending_draw_count is None
                     and not self._show_session_modal
+                    and not self._show_rules_modal
+                    and self._theme_menu_page is None
                 ):
                     self.start_auto_complete()
             elif event.key in (
@@ -979,10 +1385,31 @@ class SolitaireGUI:
             ):
                 if self._pending_draw_count is not None:
                     self.confirm_new_deal_dialog()
+                elif self._theme_menu_page is not None:
+                    self._theme_menu_page = None
+                elif self._show_rules_modal:
+                    self._show_rules_modal = False
                 elif self._show_session_modal:
                     self._show_session_modal = False
                 elif self.show_auto_complete_prompt:
                     self.start_auto_complete()
+            elif event.key == pygame.K_LEFT:
+                if (
+                    self._theme_menu_page is not None
+                    and self._theme_menu_page != "hub"
+                ):
+                    self._theme_subpage = max(0, self._theme_subpage - 1)
+            elif event.key == pygame.K_RIGHT:
+                if (
+                    self._theme_menu_page is not None
+                    and self._theme_menu_page != "hub"
+                ):
+                    rects = self._theme_dialog_rects()
+                    self._theme_subpage = min(
+                        rects.page_count - 1, self._theme_subpage + 1
+                    )
+            elif event.key == pygame.K_F11:
+                self.toggle_fullscreen()
             elif event.key == pygame.K_f:
                 self.theme.next_palette()
                 self.renderer.invalidate_faces()
@@ -991,11 +1418,38 @@ class SolitaireGUI:
                 self.renderer.invalidate_back()
             elif event.key == pygame.K_g:
                 self.theme.next_background()
-                self.renderer.invalidate_background()
+                self.hovered = None
+            self.renderer.invalidate_background()
             return True
 
         if self.auto_completing:
             self.hovered = None
+            return True
+
+        if self._theme_menu_page is not None:
+            self.hovered = None
+            self._handle_theme_modal_event(event)
+            return True
+
+        if self._show_rules_modal:
+            self.hovered = None
+            if event.type == pygame.MOUSEMOTION:
+                self.mouse_pos = event.pos
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                self.mouse_pos = event.pos
+                _, close_btn = self._rules_dialog_rects()
+                if close_btn.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_rules_close"
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.mouse_pos = event.pos
+                _, close_btn = self._rules_dialog_rects()
+                pressed = self._pressed_ui_btn
+                self._pressed_ui_btn = None
+                if (
+                    pressed == "modal_rules_close"
+                    and close_btn.collidepoint(event.pos)
+                ):
+                    self._show_rules_modal = False
             return True
 
         if self._show_session_modal:
@@ -1227,30 +1681,11 @@ class SolitaireGUI:
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             self.mouse_pos = event.pos
-            if self._session_pill_rect().collidepoint(event.pos):
-                self._pressed_ui_btn = "top_session"
-                return True
-            bar_btns = self._bottom_bar_rects()
-            if bar_btns["undo"].collidepoint(event.pos):
-                self._pressed_ui_btn = (
-                    "bar_undo" if self.can_undo_ui else "bar_noop"
-                )
-                return True
-            if bar_btns["redo"].collidepoint(event.pos):
-                self._pressed_ui_btn = (
-                    "bar_redo" if self.can_redo_ui else "bar_noop"
-                )
-                return True
-            if bar_btns["restart"].collidepoint(event.pos):
-                self._pressed_ui_btn = (
-                    "bar_restart" if self._has_dealt_cards() else "bar_noop"
-                )
-                return True
-            if bar_btns["new_deal"].collidepoint(event.pos):
-                self._pressed_ui_btn = "bar_deal"
+            if self._handle_chrome_mouse_down(event.pos):
                 return True
 
             if not self.animations.is_animating:
+                self._clear_hint()
                 self.mouse_down_pos = event.pos
                 self._pointer_down = True
                 self.dragging = False
@@ -1263,30 +1698,7 @@ class SolitaireGUI:
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             self.mouse_pos = event.pos
             if self._pressed_ui_btn is not None:
-                bar_btns = self._bottom_bar_rects()
-                pressed = self._pressed_ui_btn
-                self._pressed_ui_btn = None
-                if (
-                    pressed == "top_session"
-                    and self._session_pill_rect().collidepoint(event.pos)
-                ):
-                    self._show_session_modal = True
-                elif pressed == "bar_undo" and bar_btns["undo"].collidepoint(
-                    event.pos
-                ):
-                    self.undo_move()
-                elif pressed == "bar_redo" and bar_btns["redo"].collidepoint(
-                    event.pos
-                ):
-                    self.redo_move()
-                elif pressed == "bar_restart" and bar_btns[
-                    "restart"
-                ].collidepoint(event.pos):
-                    self.restart_current_deal()
-                elif pressed == "bar_deal" and bar_btns[
-                    "new_deal"
-                ].collidepoint(event.pos):
-                    self.open_new_deal_dialog()
+                self._handle_chrome_mouse_up(event.pos)
                 if (
                     self.game_result is None
                     and not self.animations.is_animating
@@ -1314,6 +1726,197 @@ class SolitaireGUI:
 
         return True
 
+    def _handle_theme_modal_event(self, event: pygame.event.Event) -> None:
+        """Process mouse interactions in the 2-step Customization Menu."""
+        if event.type == pygame.MOUSEMOTION:
+            self.mouse_pos = event.pos
+            return
+
+        rects = self._theme_dialog_rects()
+        page = self._theme_menu_page or "hub"
+
+        if event.type == pygame.MOUSEWHEEL and page != "hub":
+            if event.y < 0 and rects.subpage + 1 < rects.page_count:
+                self._theme_subpage = rects.subpage + 1
+            elif event.y > 0 and rects.subpage > 0:
+                self._theme_subpage = rects.subpage - 1
+            return
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            self.mouse_pos = event.pos
+            if rects.close_btn.collidepoint(event.pos):
+                self._pressed_ui_btn = "theme_close"
+                return
+            if rects.back_btn is not None and rects.back_btn.collidepoint(
+                event.pos
+            ):
+                self._pressed_ui_btn = "theme_back"
+                return
+            if (
+                rects.prev_btn is not None
+                and rects.subpage > 0
+                and rects.prev_btn.collidepoint(event.pos)
+            ):
+                self._pressed_ui_btn = "theme_prev"
+                return
+            if (
+                rects.next_btn is not None
+                and rects.subpage + 1 < rects.page_count
+                and rects.next_btn.collidepoint(event.pos)
+            ):
+                self._pressed_ui_btn = "theme_next"
+                return
+            if page == "hub":
+                for cat_key, cr in rects.category_rects.items():
+                    if cr.collidepoint(event.pos):
+                        self._pressed_ui_btn = f"theme_cat_{cat_key}"
+                        return
+            else:
+                for slot_i, tr in enumerate(rects.option_rects):
+                    if tr.collidepoint(event.pos):
+                        self._pressed_ui_btn = f"theme_slot_{slot_i}"
+                        return
+            return
+
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            self.mouse_pos = event.pos
+            pressed = self._pressed_ui_btn
+            self._pressed_ui_btn = None
+            if pressed is None:
+                return
+            if pressed == "theme_close" and rects.close_btn.collidepoint(
+                event.pos
+            ):
+                self._theme_menu_page = None
+            elif (
+                pressed == "theme_back"
+                and rects.back_btn is not None
+                and rects.back_btn.collidepoint(event.pos)
+            ):
+                self._theme_menu_page = "hub"
+                self._theme_subpage = 0
+            elif (
+                pressed == "theme_prev"
+                and rects.prev_btn is not None
+                and rects.prev_btn.collidepoint(event.pos)
+            ):
+                self._theme_subpage = max(0, rects.subpage - 1)
+            elif (
+                pressed == "theme_next"
+                and rects.next_btn is not None
+                and rects.next_btn.collidepoint(event.pos)
+            ):
+                self._theme_subpage = min(
+                    rects.page_count - 1, rects.subpage + 1
+                )
+            elif pressed.startswith("theme_cat_") and page == "hub":
+                cat = pressed.removeprefix("theme_cat_")
+                if cat in rects.category_rects and rects.category_rects[
+                    cat
+                ].collidepoint(event.pos):
+                    self._theme_menu_page = cat
+                    if cat == "tables":
+                        self._theme_subpage = self.theme.background_index // 8
+                    elif cat == "backs":
+                        self._theme_subpage = self.theme.back_index // 8
+                    else:
+                        self._theme_subpage = self.theme.palette_index // 6
+            elif pressed.startswith("theme_slot_") and page != "hub":
+                slot_i = int(pressed.rsplit("_", 1)[1])
+                if 0 <= slot_i < len(
+                    rects.option_rects
+                ) and rects.option_rects[slot_i].collidepoint(event.pos):
+                    idx = rects.option_indices[slot_i]
+                    if page == "tables":
+                        if self.theme.select_background_index(idx):
+                            self.renderer.invalidate_background()
+                    elif page == "backs":
+                        if self.theme.select_card_back_index(idx):
+                            self.renderer.invalidate_back()
+                    elif page == "faces":
+                        if self.theme.select_palette_index(idx):
+                            self.renderer.invalidate_faces()
+
+    def _handle_chrome_mouse_down(self, pos: tuple[int, int]) -> bool:
+        """Check if pos presses any compact 3D Bomba dock or top button."""
+        layout = self._layout()
+        btns = layout.dock_btns
+        if btns["undo"].collidepoint(pos):
+            self._pressed_ui_btn = (
+                "bar_undo" if self.can_undo_ui else "bar_noop"
+            )
+            return True
+        if btns["redo"].collidepoint(pos):
+            self._pressed_ui_btn = (
+                "bar_redo" if self.can_redo_ui else "bar_noop"
+            )
+            return True
+        if btns["hint"].collidepoint(pos):
+            has_h = self._compute_hint_rects() is not None
+            self._pressed_ui_btn = "bar_hint" if has_h else "bar_noop"
+            return True
+        if btns["restart"].collidepoint(pos):
+            self._pressed_ui_btn = (
+                "bar_restart" if self._has_dealt_cards() else "bar_noop"
+            )
+            return True
+        if btns["themes"].collidepoint(pos):
+            self._pressed_ui_btn = "bar_themes"
+            return True
+        if btns["new_deal"].collidepoint(pos):
+            self._pressed_ui_btn = "bar_deal"
+            return True
+        if btns["statistics"].collidepoint(pos):
+            self._pressed_ui_btn = "top_session"
+            return True
+        if btns["rules"].collidepoint(pos):
+            self._pressed_ui_btn = "bar_rules"
+            return True
+        if layout.fullscreen_btn.collidepoint(pos):
+            self._pressed_ui_btn = "tr_fullscreen"
+            return True
+        if (
+            self.board.can_auto_complete()
+            and layout.pill_auto.collidepoint(pos)
+        ):
+            self._pressed_ui_btn = "callout_auto"
+            return True
+        return False
+
+    def _handle_chrome_mouse_up(self, pos: tuple[int, int]) -> None:
+        """Dispatch action for a released compact 3D Bomba chrome button."""
+        layout = self._layout()
+        btns = layout.dock_btns
+        pressed = self._pressed_ui_btn
+        self._pressed_ui_btn = None
+        if pressed is None or pressed == "bar_noop":
+            return
+
+        if pressed == "bar_undo" and btns["undo"].collidepoint(pos):
+            self.undo_move()
+        elif pressed == "bar_redo" and btns["redo"].collidepoint(pos):
+            self.redo_move()
+        elif pressed == "bar_hint" and btns["hint"].collidepoint(pos):
+            self.trigger_hint()
+        elif pressed == "bar_restart" and btns["restart"].collidepoint(pos):
+            self.restart_current_deal()
+        elif pressed == "bar_themes" and btns["themes"].collidepoint(pos):
+            self.open_themes_menu()
+        elif pressed == "bar_deal" and btns["new_deal"].collidepoint(pos):
+            self.open_new_deal_dialog()
+        elif pressed == "top_session" and btns["statistics"].collidepoint(pos):
+            self._show_session_modal = True
+        elif pressed == "bar_rules" and btns["rules"].collidepoint(pos):
+            self._show_rules_modal = True
+        elif (
+            pressed == "tr_fullscreen"
+            and layout.fullscreen_btn.collidepoint(pos)
+        ):
+            self.toggle_fullscreen()
+        elif pressed == "callout_auto" and layout.pill_auto.collidepoint(pos):
+            if self.board.can_auto_complete():
+                self.start_auto_complete()
+
     def _record_ui_move_if_changed(
         self,
         pre_state: _UiState,
@@ -1335,11 +1938,18 @@ class SolitaireGUI:
         prev_depth = len(self.board.undo_stack)
 
         if sel.zone == "stock":
+            if not self._has_unseen_stock() and self.board.is_lost():
+                self._loss_suppressed = False
+                self._stock_exhausted = True
+                return
             if self.board.stock:
                 start = self.stock_pos
                 drawn = self.board.draw_from_stock()
-                self._unseen_stock_cards = max(
-                    0, self._unseen_stock_cards - len(drawn)
+                self._seen_stock_ids.update(id(c) for c in drawn)
+                self._unseen_stock_cards = sum(
+                    1
+                    for c in self.board.stock
+                    if id(c) not in self._seen_stock_ids
                 )
                 targets = self.waste_fan_positions()[-len(drawn):]
                 for idx, (card, end_pos) in enumerate(zip(drawn, targets)):
@@ -1350,9 +1960,6 @@ class SolitaireGUI:
                         duration=0.18,
                         delay=idx * STOCK_DRAW_STAGGER,
                     )
-            elif self._unseen_stock_cards == 0 and self.board.is_lost():
-                self._loss_suppressed = False
-                self._stock_exhausted = True
             else:
                 start = self.waste_top_pos
                 self.board.draw_from_stock()
@@ -1446,16 +2053,17 @@ class SolitaireGUI:
 
     def _try_drop_selection(self, sel: Selection) -> bool:
         """Attempt to place a dragged selection onto an overlapping pile."""
+        cw, ch = self.card_w, self.card_h
         drag_positions = self._current_drag_positions(sel)
         bx, by = drag_positions[0]
-        drop_rect = pygame.Rect(bx, by, CARD_WIDTH, CARD_HEIGHT)
+        drop_rect = pygame.Rect(bx, by, cw, ch)
 
         candidates: list[tuple[int, str, Suit | int]] = []
 
         if len(sel.cards) == 1:
             for suit in Suit:
                 fx, fy = self.foundation_pos(suit)
-                f_rect = pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
+                f_rect = pygame.Rect(fx, fy, cw, ch)
                 clipped = drop_rect.clip(f_rect)
                 area = clipped.width * clipped.height
                 if area > 0:
@@ -1466,13 +2074,11 @@ class SolitaireGUI:
             positions = self.tableau_positions(col)
             cx = self.col_x(col)
             bottom_y = (
-                positions[-1][1] + CARD_HEIGHT + 36
+                positions[-1][1] + ch + 30
                 if positions
-                else tab_top + CARD_HEIGHT + 36
+                else tab_top + ch + 30
             )
-            col_rect = pygame.Rect(
-                cx, tab_top, CARD_WIDTH, bottom_y - tab_top
-            )
+            col_rect = pygame.Rect(cx, tab_top, cw, bottom_y - tab_top)
             clipped = drop_rect.clip(col_rect)
             area = clipped.width * clipped.height
             if area > 0:
@@ -1491,11 +2097,10 @@ class SolitaireGUI:
         card_idx: int,
         dst_col: int,
     ) -> bool:
-        """Check if a tableau move will reveal a card or free a column."""
-        src_column = self.board.tableau[src_col]
-        if card_idx > 0:
-            return not src_column[card_idx - 1].face_up
-        return bool(self.board.tableau[dst_col])
+        """Check if a tableau move makes real progress on the board."""
+        return self.board.is_tableau_move_productive(
+            src_col, card_idx, dst_col
+        )
 
     def _execute_drop(
         self,
@@ -1573,19 +2178,26 @@ class SolitaireGUI:
                 )
 
     def draw(self) -> None:
-        """Render the complete board frame, dragged cards, and overlays."""
+        """Render the Royal Archives table, Bomba chrome, cards, and modals."""
         self.renderer.draw_background(self.screen)
+        self._draw_chrome()
+
         hidden_ids = self.animations.in_flight_card_ids()
         if self.dragging and self.selected is not None:
             hidden_ids.update(id(c) for c in self.selected.cards)
 
         self._draw_top_piles(hidden_ids)
         self._draw_tableau(hidden_ids)
+        self._draw_hint_overlay()
         self._draw_highlights()
         self._draw_dragged_cards()
         self.animations.draw(self.renderer, self.screen)
         if self._pending_draw_count is not None:
             self._draw_new_deal_popup()
+        elif self._theme_menu_page is not None:
+            self._draw_themes_popup()
+        elif self._show_rules_modal:
+            self._draw_rules_popup()
         elif self._show_session_modal:
             self._draw_session_popup()
         elif (
@@ -1595,27 +2207,122 @@ class SolitaireGUI:
             self._draw_auto_complete_popup()
         elif self.game_result is not None and not self.animations.is_animating:
             self._draw_end_overlay()
-        self._draw_top_bar()
-        self._draw_hud()
+
+    def _draw_chrome(self) -> None:
+        """Render compact 3D Bomba top badges, chronometer, and dock."""
+        layout = self._layout()
+        modal_open = (
+            self._pending_draw_count is not None
+            or self._show_session_modal
+            or self._show_rules_modal
+            or self._theme_menu_page is not None
+        )
+        interactive = not self.auto_completing and not modal_open
+        has_hint = (
+            self.game_result is None
+            and not self.auto_completing
+            and self._compute_hint_rects() is not None
+        )
+        can_auto = (
+            self.board.can_auto_complete()
+            and not self.auto_completing
+            and self.game_result is None
+        )
+        self.chrome.draw_all(
+            self.screen,
+            layout,
+            board=self.board,
+            session=self.session,
+            mouse_pos=self.mouse_pos,
+            pressed_btn=self._pressed_ui_btn,
+            can_undo=self.can_undo_ui and not modal_open,
+            can_redo=self.can_redo_ui,
+            has_hint=has_hint,
+            can_auto=can_auto,
+            interactive=interactive,
+        )
+
+    def _draw_hint_overlay(self) -> None:
+        """Render glowing golden card outlines and curved hint guide arrow."""
+        if (
+            self._hint_rects is None
+            or self._hint_timer <= 0.0
+            or self.animations.is_animating
+            or self.game_result is not None
+        ):
+            return
+        src_rect, dst_rect = self._hint_rects
+        self.renderer.draw_highlight(self.screen, src_rect, "hint")
+        self.renderer.draw_highlight(self.screen, dst_rect, "hint")
+
+        sx, sy = src_rect.centerx, src_rect.top + 22
+        dx, dy = dst_rect.centerx, dst_rect.centery
+        ctrl_x = (sx + dx) // 2
+        ctrl_y = min(sy, dy) - 54
+        pts: list[tuple[int, int]] = []
+        steps = 22
+        for step in range(steps + 1):
+            t = step / steps
+            inv = 1.0 - t
+            px = int(round(inv * inv * sx + 2 * inv * t * ctrl_x + t * t * dx))
+            py = int(round(inv * inv * sy + 2 * inv * t * ctrl_y + t * t * dy))
+            pts.append((px, py))
+
+        glow_surf = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
+        )
+        pygame.draw.lines(glow_surf, (255, 212, 92, 85), False, pts, 7)
+        pygame.draw.lines(glow_surf, (255, 232, 148, 225), False, pts, 2)
+        if len(pts) >= 2:
+            ax, ay = pts[-1]
+            px, py = pts[-3] if len(pts) >= 3 else pts[-2]
+            ang = math.atan2(ay - py, ax - px)
+            wing1 = (
+                int(round(ax - 11 * math.cos(ang - 0.48))),
+                int(round(ay - 11 * math.sin(ang - 0.48))),
+            )
+            wing2 = (
+                int(round(ax - 11 * math.cos(ang + 0.48))),
+                int(round(ay - 11 * math.sin(ang + 0.48))),
+            )
+            pygame.draw.polygon(
+                glow_surf, (255, 232, 148, 235), [(ax, ay), wing1, wing2]
+            )
+        self.screen.blit(glow_surf, (0, 0))
 
     def _draw_top_piles(self, hidden_ids: set[int]) -> None:
         """Render stock, waste, and the four foundation piles."""
+        cw, ch = self.card_w, self.card_h
+        rad = self.renderer.card_radius
         sx, sy = self.stock_pos
-        self.renderer.draw_empty_slot(self.screen, (sx, sy), is_stock=True)
         visible_stock = [
             c for c in self.board.stock if id(c) not in hidden_ids
         ]
         if visible_stock:
-            layers = min((len(visible_stock) - 1) // 8 + 1, 3)
-            for layer in range(layers):
-                offset = (layers - 1 - layer) * 2
-                self.renderer.draw_card(
-                    self.screen, visible_stock[-1], (sx - offset, sy - offset)
+            layers = min((len(visible_stock) - 1) // 5 + 1, 5)
+            for layer in range(layers - 1):
+                depth = layers - 1 - layer
+                edge_rect = pygame.Rect(sx - depth, sy + depth * 2, cw, ch)
+                pygame.draw.rect(
+                    self.screen,
+                    (206, 182, 126),
+                    edge_rect,
+                    border_radius=rad,
                 )
+                pygame.draw.rect(
+                    self.screen,
+                    (118, 94, 52),
+                    edge_rect,
+                    width=1,
+                    border_radius=rad,
+                )
+            self.renderer.draw_card(self.screen, visible_stock[-1], (sx, sy))
+        else:
+            self.renderer.draw_empty_slot(self.screen, (sx, sy), is_stock=True)
 
         wx, wy = self.waste_pos
-        self.renderer.draw_empty_slot(self.screen, (wx, wy))
         if self.board.waste:
+            fan_step = max(14, int(round(cw * 0.26)))
             fan_limit = self.board.draw_count
             fan_cards = self.board.waste[-fan_limit:]
             if all(id(c) in hidden_ids for c in fan_cards):
@@ -1626,19 +2333,18 @@ class SolitaireGUI:
                         self.renderer.draw_card(
                             self.screen,
                             card,
-                            (wx + idx * WASTE_FAN_OFFSET, wy),
+                            (wx + idx * fan_step, wy),
                         )
             for idx, card in enumerate(fan_cards):
                 if id(card) not in hidden_ids:
                     self.renderer.draw_card(
                         self.screen,
                         card,
-                        (wx + idx * WASTE_FAN_OFFSET, wy),
+                        (wx + idx * fan_step, wy),
                     )
 
         for suit in Suit:
             fx, fy = self.foundation_pos(suit)
-            self.renderer.draw_empty_slot(self.screen, (fx, fy), suit=suit)
             pile = [
                 c
                 for c in self.board.foundations[suit]
@@ -1646,20 +2352,33 @@ class SolitaireGUI:
             ]
             if pile:
                 self.renderer.draw_card(self.screen, pile[-1], (fx, fy))
+            else:
+                self.renderer.draw_empty_slot(self.screen, (fx, fy), suit=suit)
             if self._foundation_pulses[suit] > 0.0:
-                f_rect = pygame.Rect(fx, fy, CARD_WIDTH, CARD_HEIGHT)
+                f_rect = pygame.Rect(fx, fy, cw, ch)
                 self.renderer.draw_highlight(self.screen, f_rect, "selected")
 
     def _draw_tableau(self, hidden_ids: set[int]) -> None:
-        """Render all seven tableau columns."""
+        """Render all seven tableau columns with 3D stacked card thickness."""
+        cw, ch = self.card_w, self.card_h
+        rad = self.renderer.card_radius
         tab_top = self.tableau_top
         for col_idx in range(TABLEAU_COLUMNS):
             x = self.col_x(col_idx)
-            self.renderer.draw_empty_slot(self.screen, (x, tab_top))
             column = self.board.tableau[col_idx]
+            if not any(id(c) not in hidden_ids for c in column):
+                self.renderer.draw_empty_slot(self.screen, (x, tab_top))
             positions = self.tableau_positions(col_idx)
             for card, pos in zip(column, positions):
                 if id(card) not in hidden_ids:
+                    if not card.face_up:
+                        edge = pygame.Rect(pos[0], pos[1] + 2, cw, ch)
+                        pygame.draw.rect(
+                            self.screen,
+                            (214, 188, 130),
+                            edge,
+                            border_radius=rad,
+                        )
                     self.renderer.draw_card(self.screen, card, pos)
 
     def _draw_highlights(self) -> None:
@@ -1671,8 +2390,14 @@ class SolitaireGUI:
             or self.game_result is not None
             or self.show_auto_complete_prompt
             or self._pending_draw_count is not None
+            or self._show_session_modal
+            or self._show_rules_modal
+            or self._theme_menu_page is not None
             or self.auto_completing
         ):
+            return
+        if self.hovered.rect.width != self.card_w:
+            self.hovered = None
             return
         self.renderer.draw_highlight(self.screen, self.hovered.rect, "hover")
 
@@ -1681,6 +2406,7 @@ class SolitaireGUI:
         if not self.dragging or self.selected is None:
             return
 
+        cw, ch = self.card_w, self.card_h
         positions = self._current_drag_positions(self.selected)
         for card, pos in zip(self.selected.cards, positions):
             self.renderer.draw_card(self.screen, card, pos, elevated=True)
@@ -1690,8 +2416,8 @@ class SolitaireGUI:
         drag_rect = pygame.Rect(
             first_x,
             first_y,
-            CARD_WIDTH,
-            (last_y - first_y) + CARD_HEIGHT,
+            cw,
+            (last_y - first_y) + ch,
         )
         self.renderer.draw_highlight(self.screen, drag_rect, "selected")
 
@@ -1704,44 +2430,14 @@ class SolitaireGUI:
         self.screen.blit(veil, (0, 0))
 
         box, confirm_btn, manual_btn = self._auto_complete_dialog_rects()
-        gold = (245, 200, 75)
-
-        shadow = pygame.Surface(
-            (box.width + 16, box.height + 16), pygame.SRCALPHA
+        self.chrome.draw_modal_frame(
+            self.screen, box, "AUTO-COMPLETE READY", GOLD_SPECULAR
         )
-        pygame.draw.rect(
-            shadow,
-            (0, 0, 0, 145),
-            shadow.get_rect(),
-            border_radius=CARD_RADIUS + 8,
-        )
-        self.screen.blit(shadow, (box.x - 8, box.y + 4))
-
-        pygame.draw.rect(
-            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen, gold, box, width=2, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen,
-            (136, 114, 68),
-            box.inflate(-12, -12),
-            width=1,
-            border_radius=CARD_RADIUS,
-        )
-
-        if self._popup_title_font and self._banner_sub_font:
-            title = self._popup_title_font.render(
-                "AUTO-COMPLETE READY", True, gold
-            )
+        if self._banner_sub_font:
             sub = self._banner_sub_font.render(
                 "All tableau cards revealed! Finish automatically?",
                 True,
-                (226, 230, 238),
-            )
-            self.screen.blit(
-                title, (box.centerx - title.get_width() // 2, box.top + 24)
+                TEXT_CREAM,
             )
             self.screen.blit(
                 sub, (box.centerx - sub.get_width() // 2, box.top + 70)
@@ -1931,41 +2627,12 @@ class SolitaireGUI:
             sub_txt = "No productive moves remain on the table."
 
         box, undo_btn, deal_btn = self._end_dialog_rects()
+        self.chrome.draw_modal_frame(self.screen, box, title_txt, accent)
 
-        shadow = pygame.Surface(
-            (box.width + 16, box.height + 16), pygame.SRCALPHA
-        )
-        pygame.draw.rect(
-            shadow,
-            (0, 0, 0, 145),
-            shadow.get_rect(),
-            border_radius=CARD_RADIUS + 8,
-        )
-        self.screen.blit(shadow, (box.x - 8, box.y + 4))
-
-        pygame.draw.rect(
-            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen, accent, box, width=2, border_radius=CARD_RADIUS + 4
-        )
-        inner_tint = (136, 114, 68) if is_win else (126, 68, 72)
-        pygame.draw.rect(
-            self.screen,
-            inner_tint,
-            box.inflate(-12, -12),
-            width=1,
-            border_radius=CARD_RADIUS,
-        )
-
-        if self._banner_title_font and self._banner_sub_font:
-            title = self._banner_title_font.render(title_txt, True, accent)
-            sub = self._banner_sub_font.render(sub_txt, True, (228, 232, 238))
+        if self._banner_sub_font:
+            sub = self._banner_sub_font.render(sub_txt, True, TEXT_CREAM)
             self.screen.blit(
-                title, (box.centerx - title.get_width() // 2, box.top + 22)
-            )
-            self.screen.blit(
-                sub, (box.centerx - sub.get_width() // 2, box.top + 66)
+                sub, (box.centerx - sub.get_width() // 2, box.top + 64)
             )
             if is_win:
                 mult = (
@@ -2081,51 +2748,39 @@ class SolitaireGUI:
         self.screen.blit(veil, (0, 0))
 
         box, reset_btn, close_btn = self._session_dialog_rects()
-        gold = (245, 200, 75)
-
-        shadow = pygame.Surface(
-            (box.width + 16, box.height + 16), pygame.SRCALPHA
-        )
-        pygame.draw.rect(
-            shadow,
-            (0, 0, 0, 145),
-            shadow.get_rect(),
-            border_radius=CARD_RADIUS + 8,
-        )
-        self.screen.blit(shadow, (box.x - 8, box.y + 4))
-
-        pygame.draw.rect(
-            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen, gold, box, width=2, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen,
-            (136, 114, 68),
-            box.inflate(-12, -12),
-            width=1,
-            border_radius=CARD_RADIUS,
+        gold = GOLD_SPECULAR
+        self.chrome.draw_modal_frame(
+            self.screen, box, "SESSION SUMMARY", gold
         )
 
-        if self._popup_title_font and self._banner_sub_font:
-            title = self._popup_title_font.render(
-                "SESSION SUMMARY", True, gold
+        if self._banner_sub_font:
+            mult = (
+                self.scorer.won_multiplier
+                if self.scorer.won_multiplier is not None
+                else self.timer.multiplier
             )
-            self.screen.blit(
-                title, (box.centerx - title.get_width() // 2, box.top + 20)
-            )
+            win_est = self.scorer.calculate_final_score(mult)
+            info_font = self._hud_font or self._banner_sub_font
             lines = [
                 (
-                    f"Rounds Played: {self.session.rounds_played}   •   "
-                    f"Wins: {self.session.rounds_won} "
-                    f"({self.session.win_rate:.0f}%)",
+                    f"Played: {self.session.rounds_played}   •   "
+                    f"Won: {self.session.rounds_won} "
+                    f"({self.session.win_rate:.0f}%)   •   "
+                    f"Streak: {self.session.current_streak} "
+                    f"(Best {self.session.best_streak})",
                     (230, 234, 242),
                 ),
                 (
                     f"Best Score: {self.session.best_score:,}   •   "
-                    f"Best Time: {self.session.formatted_best_time}",
+                    f"Best Time: {self.session.formatted_best_time}   •   "
+                    f"Avg Time: {self.session.formatted_avg_time}",
                     gold,
+                ),
+                (
+                    f"Current: Draw {self.board.draw_count}   •   "
+                    f"Undos Used: {self.scorer.undos_used}   •   "
+                    f"Win Estimate: {win_est:,}",
+                    TEXT_MIST,
                 ),
                 (
                     f"Total Session Score: {self.session.total_score:,}",
@@ -2133,12 +2788,12 @@ class SolitaireGUI:
                 ),
             ]
             for idx, (text, color) in enumerate(lines):
-                surf = self._banner_sub_font.render(text, True, color)
+                surf = info_font.render(text, True, color)
                 self.screen.blit(
                     surf,
                     (
                         box.centerx - surf.get_width() // 2,
-                        box.top + 66 + idx * 28,
+                        box.top + 64 + idx * 24,
                     ),
                 )
 
@@ -2162,7 +2817,7 @@ class SolitaireGUI:
                         r_surf,
                         (
                             box.centerx - r_surf.get_width() // 2,
-                            box.top + 158 + idx * 22,
+                            box.top + 172 + idx * 22,
                         ),
                     )
             else:
@@ -2173,7 +2828,7 @@ class SolitaireGUI:
                 )
                 self.screen.blit(
                     empty,
-                    (box.centerx - empty.get_width() // 2, box.top + 176),
+                    (box.centerx - empty.get_width() // 2, box.top + 194),
                 )
 
         has_stats = (
@@ -2204,42 +2859,14 @@ class SolitaireGUI:
         self.screen.blit(veil, (0, 0))
 
         box, opt_rects, deal_btn, cancel_btn = self._new_deal_dialog_rects()
-        gold = (245, 200, 75)
-
-        shadow = pygame.Surface(
-            (box.width + 16, box.height + 16), pygame.SRCALPHA
+        self.chrome.draw_modal_frame(
+            self.screen, box, "NEW DEAL", GOLD_SPECULAR
         )
-        pygame.draw.rect(
-            shadow,
-            (0, 0, 0, 145),
-            shadow.get_rect(),
-            border_radius=CARD_RADIUS + 8,
-        )
-        self.screen.blit(shadow, (box.x - 8, box.y + 4))
-
-        pygame.draw.rect(
-            self.screen, (22, 26, 34), box, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen, gold, box, width=2, border_radius=CARD_RADIUS + 4
-        )
-        pygame.draw.rect(
-            self.screen,
-            (136, 114, 68),
-            box.inflate(-12, -12),
-            width=1,
-            border_radius=CARD_RADIUS,
-        )
-
-        if self._popup_title_font and self._banner_sub_font:
-            title = self._popup_title_font.render("NEW DEAL", True, gold)
+        if self._banner_sub_font:
             sub = self._banner_sub_font.render(
                 "Choose how many cards to draw from stock:",
                 True,
-                (226, 230, 238),
-            )
-            self.screen.blit(
-                title, (box.centerx - title.get_width() // 2, box.top + 22)
+                TEXT_CREAM,
             )
             self.screen.blit(
                 sub, (box.centerx - sub.get_width() // 2, box.top + 64)
@@ -2273,201 +2900,111 @@ class SolitaireGUI:
                 pressed=self._pressed_ui_btn == "modal_draw_cancel",
             )
 
-    def _draw_top_bar(self) -> None:
-        """Render the top status bar with timer, score, and multiplier."""
-        bar = pygame.Surface(
-            (self.win_width, TOP_BAR_HEIGHT), pygame.SRCALPHA
+    def _draw_themes_popup(self) -> None:
+        """Render the 2-step Themes & Customization modal."""
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
         )
-        bar.fill((10, 14, 20, 172))
-        pygame.draw.line(
-            bar,
-            (212, 178, 102, 56),
-            (0, TOP_BAR_HEIGHT - 1),
-            (self.win_width, TOP_BAR_HEIGHT - 1),
-            1,
+        veil.fill((0, 0, 0, 140))
+        self.screen.blit(veil, (0, 0))
+
+        page = self._theme_menu_page or "hub"
+        rects = self._theme_dialog_rects()
+        self.chrome.draw_themes_modal(
+            self.screen,
+            page,
+            rects,
+            theme=self.theme,
+            renderer=self.renderer,
+            mouse_pos=self.mouse_pos,
         )
-        self.screen.blit(bar, (0, 0))
 
-        label_font = self._hud_label_font or self._hud_font
-        value_font = self._hud_value_font or self._hud_font
-        if label_font is None or value_font is None:
-            return
-
-        mult = (
-            self.scorer.won_multiplier
-            if self.scorer.won_multiplier is not None
-            else self.timer.multiplier
-        )
-        mult_active = mult > 1.005
-        gold = (245, 200, 75)
-        silver = (232, 236, 244)
-
-        sess_val = (
-            f"{self.session.rounds_won}/{self.session.rounds_played}"
-            f" • ★{self.session.best_score:,}"
-        )
-        stats: list[tuple[str, str, tuple[int, int, int], float | None]] = [
-            ("TIME", self.timer.formatted, silver, None),
-            ("SCORE", f"{self.scorer.display_score:,}", silver, None),
-            (
-                "MULTIPLIER",
-                f"x{mult:.2f}",
-                gold if mult_active else (188, 194, 206),
-                max(0.0, min(1.0, (mult - 1.0) / 10.0)),
-            ),
-            ("MOVES", str(self.scorer.moves), silver, None),
-            ("SESSION", sess_val, gold, None),
-        ]
-
-        pill_rects = self._top_bar_pill_rects()
-        for idx, (caption, value, val_color, progress) in enumerate(stats):
-            rect = pill_rects[idx]
-            pill_w, pill_h = rect.size
-            is_sess = caption == "SESSION"
-            sess_hover = (
-                is_sess
-                and not self.auto_completing
-                and self._pending_draw_count is None
-                and rect.collidepoint(self.mouse_pos)
+        if rects.back_btn is not None:
+            self._draw_action_button(
+                rects.back_btn,
+                "‹ Back",
+                enabled=True,
+                hovered=rects.back_btn.collidepoint(self.mouse_pos),
+                pressed=self._pressed_ui_btn == "theme_back",
             )
-            pill_surf = pygame.Surface(rect.size, pygame.SRCALPHA)
-            bg_rgba = (
-                (40, 48, 62, 210) if sess_hover else (26, 32, 42, 185)
-            )
-            pygame.draw.rect(
-                pill_surf,
-                bg_rgba,
-                pill_surf.get_rect(),
-                border_radius=7,
-            )
-            if sess_hover or (is_sess and self._show_session_modal):
-                border_rgba = (245, 200, 75, 195)
-            elif progress is not None and mult_active:
-                border_rgba = (212, 178, 102, 120)
-            else:
-                border_rgba = (120, 130, 148, 80)
-            pygame.draw.rect(
-                pill_surf,
-                border_rgba,
-                pill_surf.get_rect(),
-                width=1,
-                border_radius=7,
-            )
-            if progress is not None and progress > 0.0:
-                bar_max_w = pill_w - 16
-                fill_w = max(2, int(round(bar_max_w * progress)))
-                pygame.draw.rect(
-                    pill_surf,
-                    (64, 58, 42, 160),
-                    pygame.Rect(8, pill_h - 4, bar_max_w, 2),
-                    border_radius=1,
-                )
-                pygame.draw.rect(
-                    pill_surf,
-                    (245, 200, 75, 220),
-                    pygame.Rect(8, pill_h - 4, fill_w, 2),
-                    border_radius=1,
-                )
-            self.screen.blit(pill_surf, rect.topleft)
-
-            lbl_surf = label_font.render(caption, True, (154, 162, 176))
-            val_surf = value_font.render(value, True, val_color)
-            self.screen.blit(
-                lbl_surf,
-                (rect.left + 12, rect.centery - lbl_surf.get_height() // 2),
-            )
-            self.screen.blit(
-                val_surf,
-                (
-                    rect.right - 12 - val_surf.get_width(),
-                    rect.centery - val_surf.get_height() // 2,
+        if rects.prev_btn is not None and rects.next_btn is not None:
+            can_prev = rects.subpage > 0
+            can_next = rects.subpage + 1 < rects.page_count
+            self._draw_action_button(
+                rects.prev_btn,
+                "‹ Prev",
+                enabled=can_prev,
+                hovered=can_prev and rects.prev_btn.collidepoint(
+                    self.mouse_pos
                 ),
+                pressed=self._pressed_ui_btn == "theme_prev",
             )
-
-    def _draw_hud(self) -> None:
-        """Draw the bottom control bar with action buttons and theme HUD."""
-        bar_y = self.win_height - BOTTOM_BAR_HEIGHT
-        bar = pygame.Surface(
-            (self.win_width, BOTTOM_BAR_HEIGHT), pygame.SRCALPHA
-        )
-        bar.fill((10, 14, 20, 172))
-        pygame.draw.line(
-            bar, (212, 178, 102, 56), (0, 0), (self.win_width, 0), 1
-        )
-        self.screen.blit(bar, (0, bar_y))
-
-        btns = self._bottom_bar_rects()
-        modal_open = (
-            self._pending_draw_count is not None or self._show_session_modal
-        )
-        undo_ok = self.can_undo_ui and not modal_open
-        redo_ok = self.can_redo_ui
-        restart_ok = (
-            self._has_dealt_cards()
-            and not self.auto_completing
-            and not modal_open
-        )
-        deal_ok = not self.auto_completing and not modal_open
-
-        self._draw_action_button(
-            btns["undo"],
-            "Undo",
-            enabled=undo_ok,
-            hovered=undo_ok and btns["undo"].collidepoint(self.mouse_pos),
-            pressed=self._pressed_ui_btn == "bar_undo",
-            icon="undo",
-        )
-        self._draw_action_button(
-            btns["redo"],
-            "Redo",
-            enabled=redo_ok,
-            hovered=redo_ok and btns["redo"].collidepoint(self.mouse_pos),
-            pressed=self._pressed_ui_btn == "bar_redo",
-            icon="redo",
-        )
-        self._draw_action_button(
-            btns["restart"],
-            "Restart",
-            enabled=restart_ok,
-            hovered=(
-                restart_ok and btns["restart"].collidepoint(self.mouse_pos)
-            ),
-            pressed=self._pressed_ui_btn == "bar_restart",
-        )
-        self._draw_action_button(
-            btns["new_deal"],
-            "New Deal",
-            enabled=deal_ok,
-            hovered=deal_ok and btns["new_deal"].collidepoint(self.mouse_pos),
-            pressed=self._pressed_ui_btn == "bar_deal",
-        )
-
-        auto_hint = (
-            "[A] Auto-Complete   •   "
-            if (
-                self.board.can_auto_complete()
-                and not self.auto_completing
-                and self.game_result is None
-                and not modal_open
+            self._draw_action_button(
+                rects.next_btn,
+                "Next ›",
+                enabled=can_next,
+                hovered=can_next and rects.next_btn.collidepoint(
+                    self.mouse_pos
+                ),
+                pressed=self._pressed_ui_btn == "theme_next",
             )
-            else ""
+        self._draw_action_button(
+            rects.close_btn,
+            "Close" if page == "hub" else "Done",
+            enabled=True,
+            hovered=rects.close_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "theme_close",
+            primary=True,
         )
-        info = (
-            f"{auto_hint}"
-            f"Draw {self.board.draw_count}   •   "
-            f"[F] {self.theme.palette.name}   •   "
-            f"[B] {self.theme.card_back_label}   •   "
-            f"[G] {self.theme.background_label}"
+
+    def _draw_rules_popup(self) -> None:
+        """Render the Royal Archives Game Rules & Scoring Quick View modal."""
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
         )
-        if self._hud_font is not None:
-            label = self._hud_font.render(info, True, (198, 204, 214))
-            right_edge = self.col_x(TABLEAU_COLUMNS - 1) + CARD_WIDTH
-            lx = max(
-                btns["new_deal"].right + 16,
-                right_edge - label.get_width(),
-            )
-            ly = bar_y + (BOTTOM_BAR_HEIGHT - label.get_height()) // 2
-            self.screen.blit(label, (lx, ly))
+        veil.fill((0, 0, 0, 142))
+        self.screen.blit(veil, (0, 0))
+
+        box, close_btn = self._rules_dialog_rects()
+        self.chrome.draw_modal_frame(
+            self.screen, box, "ROYAL ARCHIVES • GAME RULES", GOLD_SPECULAR
+        )
+
+        inner = pygame.Rect(box.left + 22, box.top + 64, box.width - 44, 210)
+        self.chrome.draw_3d_well(self.screen, inner, radius=8)
+
+        r_font = self._hud_font or self._banner_sub_font
+        b_font = self._button_font or r_font
+        if r_font is not None and b_font is not None:
+            entries = [
+                ("Waste → Tableau", "+5 pts"),
+                ("Waste / Tableau → Foundation", "+10 pts"),
+                ("Reveal Hidden Tableau Card", "+5 pts"),
+                ("Foundation → Tableau", "-15 pts"),
+                ("Stock Recycle (Draw 1)", "-100 pts (0 free)"),
+                ("Stock Recycle (Draw 2 / Draw 3)", "-20 pts (2 / 3 free)"),
+                ("Undo Move", "Reverts delta - 5 pts"),
+                ("Fast Victory Multiplier (<10m)", "x1.00 up to x11.00"),
+            ]
+            for idx, (action, pts) in enumerate(entries):
+                ry = inner.top + 10 + idx * 24
+                a_surf = r_font.render(action, True, TEXT_MIST)
+                is_bonus = "+" in pts or "x1" in pts
+                p_col = GOLD_LIGHT if is_bonus else TEXT_CREAM
+                p_surf = b_font.render(pts, True, p_col)
+                self.screen.blit(a_surf, (inner.left + 14, ry))
+                self.screen.blit(
+                    p_surf, (inner.right - 14 - p_surf.get_width(), ry)
+                )
+
+        self._draw_action_button(
+            close_btn,
+            "Close",
+            enabled=True,
+            hovered=close_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "modal_rules_close",
+            primary=True,
+        )
 
     def run(self, seed: int | None = None) -> None:
         """Start the main 60 FPS game loop."""
