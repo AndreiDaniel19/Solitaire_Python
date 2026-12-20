@@ -75,7 +75,8 @@ Desktop card games frequently suffer from tightly coupled GUI and rule logic, ma
 - **Schema (`SAVE_FORMAT_VERSION = 1`)**:
   - `settings`: `GameSettings` (`draw_count`, `deck_order`, `animation_speed`, `auto_complete_prompt`, `drop_highlights`, `palette_index`, `background_index`, `back_index`).
   - `high_scores`: Top-10 `HighScoreEntry` records sorted by `(-score, elapsed, moves)`, persisted across session resets.
-  - `session`: Full multi-round `GameSession` statistics and round summaries.
+  - `saved_sessions` & `active_slot_id`: Multi-slot list of `SavedSessionSlot` snapshots allowing players to create multiple named session saves, load any chosen session, update an existing slot, or delete slots directly from the GUI.
+  - `session`: Full multi-round `GameSession` statistics and round summaries for automatic resume.
   - `active_game`: Live piles (`stock`, `waste`, `foundations`, `tableau`), `undo_stack`, `redo_stack`, seen stock card pairs, `GameTimer`, and `ScoreTracker` state. On load, `MoveRecord.cards` and `_seen_stock_ids` are resolved against a unified `(Suit, Rank) -> Card` object pool so Python object identity (`id(card)`) remains consistent for animations and stock-cycle detection.
 - **Crash-Safe Atomic Writes & Sanitization**:
   - Writes serialize to `solitaire_save.json.tmp` followed by atomic `os.replace()`, preventing half-written save corruption.

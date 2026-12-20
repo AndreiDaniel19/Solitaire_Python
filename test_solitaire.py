@@ -1763,6 +1763,113 @@ class TestPhase6SettingsPersistenceAndPolish(unittest.TestCase):
             self.assertEqual(gui.board.draw_count, 3)
             self.assertEqual(gui.board.deck_order, DeckOrder.ORDERED)
 
+    def test_multi_session_manager_save_load_update_and_delete(self) -> None:
+        """Users can save multiple named sessions, load any, and delete."""
+        with tempfile.TemporaryDirectory() as tmp:
+            save_file = Path(tmp) / "multi_sessions.json"
+            gui = SolitaireGUI(save_path=save_file)
+
+            # Session A: Draw 1, seed 42, draw once from stock
+            gui.board.set_draw_count(1)
+            gui.start_new_deal(seed=42)
+            gui.animations.update(2.0)
+            sx, sy = gui.stock_pos
+            self._click(gui, (sx + 20, sy + 20))
+            gui.update(18.0)
+            board_a_text = gui.board.render_text()
+
+            # Open Saved Sessions Manager via [L], type custom name, Save New
+            gui.handle_event(
+                pygame.event.Event(pygame.KEYDOWN, {"key": pygame.K_l})
+            )
+            self.assertTrue(gui._show_saves_modal)
+            rects = gui._saves_dialog_rects()
+            self._click(gui, rects.name_input.center)
+            gui.handle_event(
+                pygame.event.Event(pygame.KEYDOWN, {"key": pygame.K_DELETE})
+            )
+            for ch in "Draw1 Run":
+                gui.handle_event(
+                    pygame.event.Event(
+                        pygame.KEYDOWN,
+                        {"key": pygame.K_a, "unicode": ch},
+                    )
+                )
+            self._click(gui, rects.create_btn.center)
+            self.assertEqual(len(gui.saved_sessions), 1)
+            self.assertEqual(gui.saved_sessions[0].name, "Draw1 Run")
+            slot_a_id = gui.saved_sessions[0].slot_id
+            self._click(gui, rects.close_btn.center)
+            self.assertFalse(gui._show_saves_modal)
+
+            # Session B: switch to Draw 3, seed 99, draw 3 cards from stock
+            gui.board.set_draw_count(3)
+            gui.start_new_deal(seed=99)
+            gui.animations.update(2.0)
+            self._click(gui, (sx + 20, sy + 20))
+            gui.update(35.0)
+            board_b_text = gui.board.render_text()
+            self.assertNotEqual(board_a_text, board_b_text)
+
+            # Save Session B from Settings -> Save New, then open Sessions (2)
+            gui.open_settings_modal()
+            _, _, save_btn, load_btn, _ = gui._settings_dialog_rects()
+            self._click(gui, save_btn.center)
+            self.assertEqual(len(gui.saved_sessions), 2)
+            slot_b_id = gui.saved_sessions[0].slot_id
+            self._click(gui, load_btn.center)
+            self.assertTrue(gui._show_saves_modal)
+            gui.draw()
+
+            # Load older Session A (row index 1) -> restores Draw 1 & board A!
+            rects = gui._saves_dialog_rects()
+            self._click(gui, rects.load_btns[1].center)
+            self.assertFalse(gui._show_saves_modal)
+            self.assertEqual(gui.board.draw_count, 1)
+            self.assertEqual(gui.board.render_text(), board_a_text)
+            self.assertEqual(gui.active_slot_id, slot_a_id)
+
+            # Draw one more card on Session A and Update Session A in-place
+            self._click(gui, (sx + 20, sy + 20))
+            gui.animations.update(1.0)
+            updated_a_text = gui.board.render_text()
+            gui.open_saves_modal()
+            rects = gui._saves_dialog_rects()
+            a_row = next(
+                i
+                for i, idx in enumerate(rects.slot_indices)
+                if gui.saved_sessions[idx].slot_id == slot_a_id
+            )
+            self._click(gui, rects.update_btns[a_row].center)
+            self.assertEqual(gui.saved_sessions[0].slot_id, slot_a_id)
+
+            # Add 4 extra slots to exercise pagination (6 total -> 2 pages),
+            # then delete Session B from page 1 and verify disk persistence
+            for extra in range(4):
+                gui.create_saved_session(f"Extra {extra}")
+            rects = gui._saves_dialog_rects()
+            self.assertEqual(rects.page_count, 2)
+            assert rects.next_btn is not None
+            self._click(gui, rects.next_btn.center)
+            gui.draw()
+            p2 = gui._saves_dialog_rects()
+            self.assertEqual(p2.page, 1)
+            b_row = next(
+                i
+                for i, idx in enumerate(p2.slot_indices)
+                if gui.saved_sessions[idx].slot_id == slot_b_id
+            )
+            self._click(gui, p2.delete_btns[b_row].center)
+            self.assertNotIn(
+                slot_b_id, [s.slot_id for s in gui.saved_sessions]
+            )
+
+            # Fresh GUI instance loads all remaining 5 slots from disk
+            reloaded = SolitaireGUI(save_path=save_file)
+            self.assertEqual(len(reloaded.saved_sessions), 5)
+            self.assertTrue(reloaded.load_session_slot(slot_a_id))
+            self.assertEqual(reloaded.board.render_text(), updated_a_text)
+
 
 if __name__ == "__main__":
     demo_board = Board()

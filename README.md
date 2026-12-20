@@ -13,7 +13,7 @@ A production-grade Klondike Solitaire desktop game written in Python with `pygam
   - **Visual & Speed Controls**: Configurable `Animation Speed` (`Normal`, `Fast`, `Off`), `Auto-Complete Prompt` (`On`/`Off`), and `Drag Target Highlights` (`On`/`Off`).
 - **Undo / Redo & Smart Hints**: Unlimited move rollback and reapply (including recovering from deadlocked states) plus a non-spoiler curved golden hint guide arrow.
 - **Scoring, Chronometer & Multi-Round Sessions**: Microsoft Klondike point values, anti-farming caps, fast-victory multiplier (`x1.00` to `x11.00` within 10 minutes), and multi-round session tracking (`Win Rate`, `Win Streak`, `Best Score`, `Best Time`).
-- **Persistent Sessions & All-Time High Scores**: Automatic atomic JSON save on exit and win (`solitaire_save.json`), seamless mid-game resume on launch, manual `Save Game` / `Load Game` controls, and a persistent Top-10 High Scores leaderboard.
+- **Persistent Multi-Session Manager & All-Time High Scores**: Automatic atomic JSON save on exit and win (`solitaire_save.json`), seamless mid-game resume on launch, an interactive **Saved Sessions Manager** (`[L]` or via `Settings` / `Stats`) to save multiple named sessions, choose any session to **Load**, **Update**, or **Delete**, plus a persistent Top-10 High Scores leaderboard.
 - **3D Royal Archives Visuals & Animations**: Supersampled anti-aliased card faces (12 palettes including Large Print and Four-Color), 16 gaming tables, 16 embossed card backs, 60 FPS cubic ease-out card flights, 3D horizontal card flips, floating score popups (`+10`, `-15`), valid drop-target glow, and victory particles.
 
 ---
@@ -40,7 +40,8 @@ python main.py
 | `R` | **Restart** the current deal from move zero with the exact same card order |
 | `H` | Trigger a visual **Hint** for the highest-priority productive move |
 | `A` | Trigger **Auto-Complete** once all tableau cards are revealed |
-| `O` | Open **Settings & Persistence** modal (gameplay options, Save/Load Game) |
+| `O` | Open **Settings & Persistence** modal (gameplay options, Save New, Sessions) |
+| `L` | Open **Saved Sessions Manager** (create named saves, Load, Update, or Delete sessions) |
 | `T` | Open 2-step **Themes & Customization** gallery (Tables, Card Backs, Card Faces) |
 | `S` | Open **Session & High Scores** summary modal |
 | `F` / `B` / `G` | Quick-cycle Card **F**ace palette / Card **B**ack / Table Back**g**round |
