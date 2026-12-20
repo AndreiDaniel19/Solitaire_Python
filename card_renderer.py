@@ -1138,6 +1138,32 @@ class CardRenderer:
         )
         target.blit(face, draw_pos)
 
+    def draw_card_flip(
+        self,
+        target: pygame.Surface,
+        card: Card,
+        pos: tuple[int, int],
+        progress: float,
+    ) -> None:
+        """Draw a card turning face-up with 3D horizontal foreshortening."""
+        clamped = min(max(progress, 0.0), 1.0)
+        scale_x = abs(math.cos(math.pi * clamped))
+        width = max(2, int(round(self.card_w * scale_x)))
+        lift = int(round(4.0 * math.sin(math.pi * clamped)))
+        source = (
+            self.get_back_surface()
+            if clamped < 0.5
+            else self.get_face_surface(card)
+        )
+        scaled = pygame.transform.smoothscale(source, (width, self.card_h))
+        draw_x = pos[0] + (self.card_w - width) // 2
+        draw_y = pos[1] - lift
+        target.blit(
+            self._resting_shadow,
+            (pos[0] - _REST_PAD, pos[1] - _REST_PAD),
+        )
+        target.blit(scaled, (draw_x, draw_y))
+
     def draw_empty_slot(
         self,
         target: pygame.Surface,
