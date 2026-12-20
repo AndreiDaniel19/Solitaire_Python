@@ -1,6 +1,8 @@
-"""Unit tests and console check for Phases 1 through 5 of Solitaire."""
+"""Unit tests and console check for Phases 1 through 6 of Solitaire."""
 
 import os
+from pathlib import Path
+import tempfile
 import unittest
 
 import pygame
@@ -8,8 +10,14 @@ import pygame
 from animation import AnimationManager
 from board import TABLEAU_COLUMNS, Board, MoveKind, MoveRecord
 from card import Card, Color, Rank, Suit
-from deck import Deck
+from deck import WINNABLE_SEEDS, Deck, DeckOrder
 from gui import SolitaireGUI
+from persistence import (
+    GameSettings,
+    HighScoreEntry,
+    PersistenceManager,
+    update_high_scores,
+)
 from rules import (
     can_draw_from_stock,
     can_move_to_foundation,
@@ -193,11 +201,13 @@ class TestPhase2GUI(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        """Configure headless SDL video driver for GUI unit tests."""
         cls._prev_driver = os.environ.get("SDL_VIDEODRIVER")
         os.environ["SDL_VIDEODRIVER"] = "dummy"
 
     @classmethod
     def tearDownClass(cls) -> None:
+        """Shut down Pygame and restore previous SDL video driver."""
         pygame.quit()
         if cls._prev_driver is None:
             os.environ.pop("SDL_VIDEODRIVER", None)
@@ -1497,6 +1507,261 @@ class TestPhase5TimerAndScoring(unittest.TestCase):
         # stops immediately with 'loss' instead of endless stock refreshing!
         self.assertTrue(gui.board.is_lost())
         self.assertEqual(gui.game_result, "loss")
+
+
+class TestPhase6SettingsPersistenceAndPolish(unittest.TestCase):
+    """Verify deck orders, settings, JSON persistence, and visual polish."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Configure headless SDL video driver for Phase 6 GUI tests."""
+        cls._prev_driver = os.environ.get("SDL_VIDEODRIVER")
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        """Shut down Pygame and restore previous SDL video driver."""
+        pygame.quit()
+        if cls._prev_driver is None:
+            os.environ.pop("SDL_VIDEODRIVER", None)
+        else:
+            os.environ["SDL_VIDEODRIVER"] = cls._prev_driver
+
+    @staticmethod
+    def _click(gui: SolitaireGUI, pos: tuple[int, int]) -> None:
+        """Simulate a full left-mouse button press and release at pos."""
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN, {"button": 1, "pos": pos}
+            )
+        )
+        gui.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONUP, {"button": 1, "pos": pos}
+            )
+        )
+
+    def test_deck_order_modes_winnable_and_ordered_restart(self) -> None:
+        """Ordered and Winnable deck orders deal deterministically."""
+        with self.assertRaises(ValueError):
+            Board().set_deck_order("invalid")  # type: ignore[arg-type]
+
+        b_ord_1 = Board(deck_order=DeckOrder.ORDERED)
+        b_ord_2 = Board(deck_order=DeckOrder.ORDERED)
+        self.assertIsNone(b_ord_1.deal_new_game(seed=123))
+        self.assertIsNone(b_ord_2.deal_new_game(seed=999))
+        self.assertEqual(b_ord_1.render_text(), b_ord_2.render_text())
+
+        b_win = Board(draw_count=3, deck_order=DeckOrder.WINNABLE)
+        resolved = b_win.deal_new_game(seed=5)
+        self.assertIn(resolved, WINNABLE_SEEDS)
+
+        # Ordered deals also replay identically via GUI Restart
+        gui = SolitaireGUI()
+        gui.board.set_deck_order(DeckOrder.ORDERED)
+        gui.start_new_deal()
+        gui.animations.update(2.0)
+        ordered_layout = gui.board.render_text()
+        sx, sy = gui.stock_pos
+        self._click(gui, (sx + 20, sy + 20))
+        gui.animations.update(1.0)
+        self.assertNotEqual(gui.board.render_text(), ordered_layout)
+        self.assertTrue(gui.restart_current_deal())
+        gui.animations.update(2.0)
+        self.assertEqual(gui.board.render_text(), ordered_layout)
+
+    def test_settings_sanitization_and_corrupt_save_recovery(self) -> None:
+        """Invalid settings sanitize safely and corrupt JSON returns None."""
+        cfg = GameSettings.from_dict(
+            {
+                "draw_count": 99,
+                "deck_order": "chaos",
+                "animation_speed": "warp",
+                "auto_complete_prompt": "yes",
+                "palette_index": -4,
+            }
+        )
+        self.assertEqual(cfg.draw_count, 1)
+        self.assertEqual(cfg.deck_order, DeckOrder.RANDOM.value)
+        self.assertEqual(cfg.animation_speed, "normal")
+        self.assertTrue(cfg.auto_complete_prompt)
+        self.assertEqual(cfg.palette_index, 0)
+
+        scores: list[HighScoreEntry] = []
+        scores, top_1 = update_high_scores(
+            scores, 850, 140.0, 62, 1, "2026-12-19"
+        )
+        self.assertTrue(top_1)
+        scores, top_2 = update_high_scores(
+            scores, 1200, 95.0, 54, 3, "2026-12-19"
+        )
+        self.assertTrue(top_2)
+        scores, top_3 = update_high_scores(
+            scores, 900, 110.0, 60, 2, "2026-12-19"
+        )
+        self.assertFalse(top_3)
+        self.assertEqual([s.score for s in scores], [1200, 900, 850])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.json"
+            bad_path.write_text("{not valid json", encoding="utf-8")
+            mgr = PersistenceManager(bad_path)
+            self.assertIsNone(mgr.load())
+
+    def test_full_session_and_active_board_save_load_round_trip(self) -> None:
+        """Saved mid-game session, undo history, and themes reload cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            save_file = Path(tmp) / "solitaire_save.json"
+
+            gui1 = SolitaireGUI(save_path=save_file)
+            gui1.board.set_draw_count(2)
+            gui1.board.set_deck_order(DeckOrder.WINNABLE)
+            gui1.theme.select_palette_index(3)
+            gui1.settings.animation_speed = "fast"
+            gui1.animations.speed_scale = gui1.settings.speed_scale
+            gui1.start_new_deal(seed=WINNABLE_SEEDS[0])
+            gui1.animations.update(2.0)
+
+            # Draw from stock and tick timer so round is active on disk
+            sx, sy = gui1.stock_pos
+            self._click(gui1, (sx + 20, sy + 20))
+            gui1.update(42.5)
+            saved_board_txt = gui1.board.render_text()
+            saved_moves = gui1.scorer.moves
+            self.assertTrue(gui1.save_state())
+            self.assertTrue(save_file.is_file())
+
+            # Launch fresh GUI pointing at save_file -> restores everything
+            gui2 = SolitaireGUI(save_path=save_file)
+            self.assertTrue(gui2._restored_active_game)
+            self.assertEqual(gui2.board.draw_count, 2)
+            self.assertEqual(gui2.board.deck_order, DeckOrder.WINNABLE)
+            self.assertEqual(gui2.theme.palette_index, 3)
+            self.assertEqual(gui2.settings.animation_speed, "fast")
+            self.assertEqual(gui2.board.render_text(), saved_board_txt)
+            self.assertEqual(gui2.scorer.moves, saved_moves)
+            self.assertAlmostEqual(gui2.timer.elapsed, 42.5, places=1)
+            self.assertEqual(gui2.session.rounds_played, 1)
+
+            # Undo on the reloaded board works and keeps object IDs synced
+            self.assertTrue(gui2.undo_move())
+            gui2.animations.update(1.0)
+            self.assertEqual(len(gui2.board.waste), 0)
+
+    def test_win_persists_high_score_and_survives_session_reset(self) -> None:
+        """Winning records persistent high score and spawns confetti."""
+        with tempfile.TemporaryDirectory() as tmp:
+            save_file = Path(tmp) / "scores.json"
+            gui = SolitaireGUI(save_path=save_file)
+            for suit in Suit:
+                limit = 12 if suit == Suit.SPADES else 13
+                gui.board.foundations[suit] = [
+                    Card(suit, Rank(r), face_up=True)
+                    for r in range(1, limit + 1)
+                ]
+            gui.board.stock.clear()
+            gui.board.waste.clear()
+            for col in gui.board.tableau:
+                col.clear()
+            gui.board.tableau[0] = [
+                Card(Suit.SPADES, Rank.KING, face_up=True)
+            ]
+            gui.scorer.base_score = 150
+            gui.timer.start()
+            gui.timer.elapsed = 60.0
+
+            c0_x, c0_y = gui.tableau_positions(0)[0]
+            self._click(gui, (c0_x + 15, c0_y + 15))
+            gui.update(1.0)
+            self.assertEqual(gui.game_result, "win")
+            self.assertEqual(len(gui.high_scores), 1)
+            self.assertEqual(gui.high_scores[0].score, 1600)
+            self.assertGreater(len(gui.animations.particles), 0)
+            gui.draw()
+
+            # Resetting session clears session rounds but keeps high scores
+            gui.session.reset_session()
+            gui.save_state()
+            reloaded = SolitaireGUI(save_path=save_file)
+            self.assertEqual(reloaded.session.rounds_played, 0)
+            self.assertEqual(len(reloaded.high_scores), 1)
+            self.assertEqual(reloaded.high_scores[0].score, 1600)
+
+    def test_settings_modal_visual_feedback_flips_popups_and_targets(
+        self,
+    ) -> None:
+        """Settings modal, 3D flips, score popups, and drop targets render."""
+        with tempfile.TemporaryDirectory() as tmp:
+            save_file = Path(tmp) / "ui_cfg.json"
+            gui = SolitaireGUI(save_path=save_file)
+            gui.start_new_deal(seed=42)
+            gui.animations.update(2.0)
+
+            # Open Settings modal from dock button
+            btns = gui._bottom_bar_rects()
+            self._click(gui, btns["settings"].center)
+            self.assertTrue(gui._show_settings_modal)
+            gui.draw()
+
+            _, options, save_btn, load_btn, close_btn = (
+                gui._settings_dialog_rects()
+            )
+            self._click(gui, options["animation_speed"]["fast"].center)
+            self.assertEqual(gui.settings.animation_speed, "fast")
+            self.assertAlmostEqual(gui.animations.speed_scale, 0.48)
+
+            self._click(gui, options["deck_order"]["winnable"].center)
+            self.assertEqual(gui.board.deck_order, DeckOrder.WINNABLE)
+
+            self._click(gui, save_btn.center)
+            self.assertIsNotNone(gui._status_toast)
+            gui.draw()
+
+            self._click(gui, close_btn.center)
+            self.assertFalse(gui._show_settings_modal)
+
+            # Drag C1 [9♥] toward C5 [10♣] -> draws valid drop target glow,
+            # then dropping flips hidden card in C1 (3D flip) & spawns +5 popup
+            c1_x, c1_y = gui.tableau_positions(1)[-1]
+            c5_x, c5_y = gui.tableau_positions(5)[-1]
+            gui.handle_event(
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONDOWN,
+                    {"button": 1, "pos": (c1_x + 20, c1_y + 20)},
+                )
+            )
+            gui.handle_event(
+                pygame.event.Event(
+                    pygame.MOUSEMOTION, {"pos": (c5_x + 20, c5_y + 20)}
+                )
+            )
+            self.assertTrue(gui.dragging)
+            gui.draw()
+            gui.handle_event(
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONUP,
+                    {"button": 1, "pos": (c5_x + 20, c5_y + 20)},
+                )
+            )
+            self.assertEqual(len(gui.animations.flips), 1)
+            self.assertEqual(len(gui.animations.popups), 1)
+            self.assertEqual(gui.animations.popups[0].text, "+5")
+            gui.update(0.05)
+            gui.draw()
+            gui.update(1.0)
+            self.assertEqual(len(gui.animations.flips), 0)
+            self.assertEqual(len(gui.animations.popups), 0)
+
+            # New Deal modal also allows picking DeckOrder directly
+            gui.open_new_deal_dialog()
+            nd_box, opt_rects, deal_btn, _ = gui._new_deal_dialog_rects()
+            order_rects = gui._new_deal_deck_order_rects(nd_box)
+            self._click(gui, opt_rects[3].center)
+            self._click(gui, order_rects[DeckOrder.ORDERED].center)
+            gui.draw()
+            self._click(gui, deal_btn.center)
+            self.assertEqual(gui.board.draw_count, 3)
+            self.assertEqual(gui.board.deck_order, DeckOrder.ORDERED)
 
 
 if __name__ == "__main__":
