@@ -33,7 +33,9 @@ from persistence import (
     GameSettings,
     HighScoreEntry,
     PersistenceManager,
+    SavedSessionSlot,
     apply_session_data,
+    build_session_slot,
     restore_active_game,
     update_high_scores,
 )
@@ -61,6 +63,27 @@ FOUNDATION_PULSE_TIME = 0.22
 UNDO_REDO_DURATION = 0.16
 STOCK_DRAW_STAGGER = 0.035
 HINT_DISPLAY_DURATION = 2.4
+SESSIONS_PER_PAGE = 4
+
+
+@dataclass
+class _SavesModalRects:
+    """Layout rectangles for the multi-slot Saved Sessions Manager modal."""
+
+    box: pygame.Rect
+    name_input: pygame.Rect
+    create_btn: pygame.Rect
+    row_rects: list[pygame.Rect]
+    load_btns: list[pygame.Rect]
+    update_btns: list[pygame.Rect]
+    delete_btns: list[pygame.Rect]
+    slot_indices: list[int]
+    back_btn: pygame.Rect
+    close_btn: pygame.Rect
+    prev_btn: pygame.Rect | None = None
+    next_btn: pygame.Rect | None = None
+    page: int = 0
+    page_count: int = 1
 
 
 def _get_work_area() -> tuple[int, int, int, int]:
@@ -227,6 +250,8 @@ class SolitaireGUI:
             deck_order=self.board.deck_order.value,
         )
         self.high_scores: list[HighScoreEntry] = []
+        self.saved_sessions: list[SavedSessionSlot] = []
+        self.active_slot_id: str | None = None
 
         self._hud_font = pygame.font.SysFont("segoeui", 14)
         self._hud_label_font = pygame.font.SysFont("segoeui", 11, bold=True)
@@ -266,6 +291,10 @@ class SolitaireGUI:
         self._show_session_modal: bool = False
         self._show_rules_modal: bool = False
         self._show_settings_modal: bool = False
+        self._show_saves_modal: bool = False
+        self._saves_page: int = 0
+        self._save_name_text: str = ""
+        self._save_name_focused: bool = False
         self._theme_menu_page: str | None = None
         self._theme_subpage: int = 0
         self._hint_rects: tuple[pygame.Rect, pygame.Rect] | None = None
@@ -322,7 +351,7 @@ class SolitaireGUI:
             self.show_auto_complete_prompt = False
 
     def save_state(self) -> bool:
-        """Persist settings, high scores, session stats, and active board."""
+        """Persist settings, high scores, session slots, and active board."""
         if not self.persistence.enabled:
             return False
         self._sync_settings_from_runtime()
@@ -332,16 +361,20 @@ class SolitaireGUI:
             session=self.session,
             board=self.board,
             seen_stock_ids=self._seen_stock_ids,
+            saved_sessions=self.saved_sessions,
+            active_slot_id=self.active_slot_id,
             auto_complete_dismissed=self.auto_complete_dismissed,
             initial_snapshot=self._initial_board_snapshot,
         )
 
     def _load_persisted_state(self, *, restore_board: bool = True) -> bool:
-        """Load saved settings, high scores, session, and optional board."""
+        """Load saved settings, high scores, slots, session, and board."""
         loaded = self.persistence.load()
         if loaded is None:
             return False
         self.high_scores = list(loaded.high_scores)
+        self.saved_sessions = list(loaded.saved_sessions)
+        self.active_slot_id = loaded.active_slot_id
         self.apply_settings(loaded.settings, sync_board_rules=True)
         apply_session_data(self.session, loaded.session_data)
 
@@ -361,6 +394,176 @@ class SolitaireGUI:
                 self._restored_active_game = True
                 self._reset_stock_cycle()
                 self._refresh_game_result()
+        return True
+
+    def _next_default_session_name(self) -> str:
+        """Generate the next unused 'Session N' label for quick saving."""
+        existing = {slot.name.lower() for slot in self.saved_sessions}
+        index = 1
+        while f"session {index}" in existing:
+            index += 1
+        return f"Session {index}"
+
+    def open_saves_modal(self) -> None:
+        """Open the interactive multi-session Save / Load / Delete manager."""
+        if self.auto_completing:
+            return
+        self._pointer_down = False
+        self.dragging = False
+        self.selected = None
+        self.hovered = None
+        self._pressed_ui_btn = None
+        self._show_session_modal = False
+        self._show_rules_modal = False
+        self._show_settings_modal = False
+        self._theme_menu_page = None
+        self._clear_hint()
+        self._saves_page = 0
+        self._save_name_text = self._next_default_session_name()
+        self._save_name_focused = False
+        self._show_saves_modal = True
+
+    def create_saved_session(
+        self,
+        name: str | None = None,
+    ) -> SavedSessionSlot | None:
+        """Snapshot current session and board into a new named save slot."""
+        if not self.persistence.enabled:
+            return None
+        chosen = (
+            name.strip()
+            if isinstance(name, str) and name.strip()
+            else self._next_default_session_name()
+        )
+        slot = build_session_slot(
+            name=chosen,
+            board=self.board,
+            session=self.session,
+            seen_stock_ids=self._seen_stock_ids,
+            auto_complete_dismissed=self.auto_complete_dismissed,
+            initial_snapshot=self._initial_board_snapshot,
+        )
+        self.saved_sessions.insert(0, slot)
+        self.active_slot_id = slot.slot_id
+        self._saves_page = 0
+        self._save_name_text = self._next_default_session_name()
+        self._save_name_focused = False
+        self.save_state()
+        self._show_toast(f"Saved '{slot.name}'!")
+        return slot
+
+    def overwrite_saved_session(self, slot_id: str) -> bool:
+        """Update an existing saved session slot with current game state."""
+        if not self.persistence.enabled:
+            return False
+        target_idx = next(
+            (
+                i
+                for i, s in enumerate(self.saved_sessions)
+                if s.slot_id == slot_id
+            ),
+            -1,
+        )
+        if target_idx < 0:
+            return False
+        existing = self.saved_sessions.pop(target_idx)
+        updated = build_session_slot(
+            name=existing.name,
+            board=self.board,
+            session=self.session,
+            seen_stock_ids=self._seen_stock_ids,
+            slot_id=existing.slot_id,
+            auto_complete_dismissed=self.auto_complete_dismissed,
+            initial_snapshot=self._initial_board_snapshot,
+        )
+        self.saved_sessions.insert(0, updated)
+        self.active_slot_id = updated.slot_id
+        self._saves_page = 0
+        self.save_state()
+        self._show_toast(f"Updated '{updated.name}'!")
+        return True
+
+    def load_session_slot(self, slot_id: str) -> bool:
+        """Load a specific saved session slot's stats and board state."""
+        slot = next(
+            (s for s in self.saved_sessions if s.slot_id == slot_id),
+            None,
+        )
+        if slot is None:
+            self._show_toast("Saved session not found.")
+            return False
+
+        self.animations.clear()
+        self.selected = None
+        self.hovered = None
+        self._pointer_down = False
+        self.dragging = False
+        self.show_auto_complete_prompt = False
+        self._pending_draw_count = None
+        self._pending_deck_order = None
+        self._clear_hint()
+
+        apply_session_data(self.session, slot.session_data)
+        restored_ok = False
+        if slot.active_game_data is not None:
+            restored = restore_active_game(
+                slot.active_game_data, self.board, self.session
+            )
+            if restored is not None:
+                seen_ids, dismissed, snap = restored
+                self._seen_stock_ids = seen_ids
+                self.auto_complete_dismissed = dismissed
+                self._initial_board_snapshot = snap
+                restored_ok = True
+
+        if not restored_ok:
+            self.board.reset()
+            self.board.set_draw_count(slot.draw_count)
+            try:
+                self.board.set_deck_order(DeckOrder(slot.deck_order))
+            except ValueError:
+                self.board.set_deck_order(DeckOrder.RANDOM)
+            self.timer.reset()
+            self.scorer.reset()
+            self._seen_stock_ids = set()
+            self.auto_complete_dismissed = False
+            self._initial_board_snapshot = None
+
+        self._ui_undo_stack.clear()
+        self._ui_redo_stack.clear()
+        self._loss_suppressed = False
+        self.active_slot_id = slot.slot_id
+        self._show_saves_modal = False
+        self._show_settings_modal = False
+        self._show_session_modal = False
+        self._reset_stock_cycle()
+        self._refresh_game_result()
+        self.save_state()
+        self._show_toast(f"Loaded '{slot.name}'!")
+        return True
+
+    def delete_session_slot(self, slot_id: str) -> bool:
+        """Remove a saved session slot from the list and persist changes."""
+        target_idx = next(
+            (
+                i
+                for i, s in enumerate(self.saved_sessions)
+                if s.slot_id == slot_id
+            ),
+            -1,
+        )
+        if target_idx < 0:
+            return False
+        removed = self.saved_sessions.pop(target_idx)
+        if self.active_slot_id == slot_id:
+            self.active_slot_id = None
+        max_page = max(
+            0, math.ceil(len(self.saved_sessions) / SESSIONS_PER_PAGE) - 1
+        )
+        self._saves_page = min(self._saves_page, max_page)
+        self._save_name_text = self._next_default_session_name()
+        self.save_state()
+        self._show_toast(f"Deleted '{removed.name}'.")
         return True
 
     def load_saved_game(self) -> bool:
@@ -547,6 +750,7 @@ class SolitaireGUI:
         self._show_session_modal = False
         self._show_rules_modal = False
         self._show_settings_modal = False
+        self._show_saves_modal = False
         self._theme_menu_page = None
         self._clear_hint()
         self._initial_board_snapshot = None
@@ -700,6 +904,7 @@ class SolitaireGUI:
             and not self._show_session_modal
             and not self._show_rules_modal
             and not self._show_settings_modal
+            and not self._show_saves_modal
             and self._theme_menu_page is None
             and self.board.can_redo()
         )
@@ -725,6 +930,7 @@ class SolitaireGUI:
         self._show_session_modal = False
         self._show_rules_modal = False
         self._show_settings_modal = False
+        self._show_saves_modal = False
         self._theme_menu_page = None
         self._clear_hint()
         self._pending_draw_count = self.board.draw_count
@@ -755,6 +961,7 @@ class SolitaireGUI:
         self._pressed_ui_btn = None
         self._show_session_modal = False
         self._show_rules_modal = False
+        self._show_saves_modal = False
         self._theme_menu_page = None
         self._clear_hint()
         self._show_settings_modal = True
@@ -1037,8 +1244,94 @@ class SolitaireGUI:
         self._show_session_modal = False
         self._show_rules_modal = False
         self._show_settings_modal = False
+        self._show_saves_modal = False
         self._theme_menu_page = "hub"
         self._theme_subpage = 0
+
+    def _saves_dialog_rects(self) -> _SavesModalRects:
+        """Compute hit rectangles for the Saved Sessions Manager modal."""
+        bw = min(616, self.win_width - 36)
+        bh = min(464, self.win_height - 24)
+        box = pygame.Rect(0, 0, bw, bh)
+        box.center = (self.win_width // 2, self.win_height // 2)
+
+        top_y = box.top + 58
+        create_w = 142
+        gap = 12
+        inp_w = bw - 48 - create_w - gap
+        name_inp = pygame.Rect(box.left + 24, top_y, inp_w, 34)
+        create_btn = pygame.Rect(name_inp.right + gap, top_y, create_w, 34)
+
+        total_slots = len(self.saved_sessions)
+        page_count = max(1, math.ceil(total_slots / SESSIONS_PER_PAGE))
+        cur_page = max(0, min(self._saves_page, page_count - 1))
+        self._saves_page = cur_page
+        start_i = cur_page * SESSIONS_PER_PAGE
+        end_i = min(total_slots, start_i + SESSIONS_PER_PAGE)
+        indices = list(range(start_i, end_i))
+
+        list_top = box.top + 102
+        list_bot = box.bottom - 58
+        row_gap = 8
+        row_h = max(
+            54,
+            (list_bot - list_top - (SESSIONS_PER_PAGE - 1) * row_gap)
+            // SESSIONS_PER_PAGE,
+        )
+        row_w = bw - 48
+
+        row_rects: list[pygame.Rect] = []
+        load_btns: list[pygame.Rect] = []
+        update_btns: list[pygame.Rect] = []
+        delete_btns: list[pygame.Rect] = []
+        for pos_i in range(len(indices)):
+            ry = list_top + pos_i * (row_h + row_gap)
+            rr = pygame.Rect(box.left + 24, ry, row_w, row_h)
+            row_rects.append(rr)
+            by = rr.centery - 15
+            del_r = pygame.Rect(rr.right - 10 - 72, by, 72, 30)
+            upd_r = pygame.Rect(del_r.left - 8 - 76, by, 76, 30)
+            lod_r = pygame.Rect(upd_r.left - 8 - 72, by, 72, 30)
+            load_btns.append(lod_r)
+            update_btns.append(upd_r)
+            delete_btns.append(del_r)
+
+        nav_y = box.bottom - 46
+        if page_count > 1:
+            back_btn = pygame.Rect(box.left + 24, nav_y, 124, 34)
+            prev_btn: pygame.Rect | None = pygame.Rect(
+                box.centerx - 118, nav_y + 1, 74, 32
+            )
+            next_btn: pygame.Rect | None = pygame.Rect(
+                box.centerx + 44, nav_y + 1, 74, 32
+            )
+            close_btn = pygame.Rect(box.right - 24 - 118, nav_y, 118, 34)
+        else:
+            prev_btn = None
+            next_btn = None
+            back_btn = pygame.Rect(0, 0, 146, 36)
+            close_btn = pygame.Rect(0, 0, 140, 36)
+            tot_w = back_btn.width + 16 + close_btn.width
+            bx = box.centerx - tot_w // 2
+            back_btn.topleft = (bx, nav_y)
+            close_btn.topleft = (back_btn.right + 16, nav_y)
+
+        return _SavesModalRects(
+            box=box,
+            name_input=name_inp,
+            create_btn=create_btn,
+            row_rects=row_rects,
+            load_btns=load_btns,
+            update_btns=update_btns,
+            delete_btns=delete_btns,
+            slot_indices=indices,
+            back_btn=back_btn,
+            close_btn=close_btn,
+            prev_btn=prev_btn,
+            next_btn=next_btn,
+            page=cur_page,
+            page_count=page_count,
+        )
 
     def _settings_dialog_rects(
         self,
@@ -1107,6 +1400,10 @@ class SolitaireGUI:
         )
         return (box, close_btn)
 
+    def _session_saves_btn_rect(self, box: pygame.Rect) -> pygame.Rect:
+        """Return the Manage Saves button rectangle on the Session modal."""
+        return pygame.Rect(box.left + 28, box.bottom - 50, 152, 38)
+
     def _session_dialog_rects(
         self,
     ) -> tuple[pygame.Rect, pygame.Rect, pygame.Rect]:
@@ -1114,13 +1411,12 @@ class SolitaireGUI:
         bh = min(444, self.win_height - 28)
         box = pygame.Rect(0, 0, min(560, self.win_width - 40), bh)
         box.center = (self.win_width // 2, self.win_height // 2)
-        reset_btn = pygame.Rect(0, 0, 168, 38)
-        close_btn = pygame.Rect(0, 0, 152, 38)
-        gap = 18
-        total_w = reset_btn.width + gap + close_btn.width
-        start_x = box.centerx - total_w // 2
+        saves_btn = self._session_saves_btn_rect(box)
+        reset_btn = pygame.Rect(0, 0, 156, 38)
+        close_btn = pygame.Rect(0, 0, 136, 38)
+        gap = 14
         btn_y = box.bottom - 50
-        reset_btn.topleft = (start_x, btn_y)
+        reset_btn.topleft = (saves_btn.right + gap, btn_y)
         close_btn.topleft = (reset_btn.right + gap, btn_y)
         return (box, reset_btn, close_btn)
 
@@ -1485,6 +1781,7 @@ class SolitaireGUI:
             or self._show_session_modal
             or self._show_rules_modal
             or self._show_settings_modal
+            or self._show_saves_modal
             or self._theme_menu_page is not None
             or self.show_auto_complete_prompt
             or self.auto_completing
@@ -1615,6 +1912,10 @@ class SolitaireGUI:
             return True
 
         if event.type == pygame.KEYDOWN:
+            if self._show_saves_modal:
+                self._handle_saves_modal_key(event)
+                return True
+
             if event.key == pygame.K_ESCAPE:
                 if self._theme_menu_page is not None:
                     if self._theme_menu_page != "hub":
@@ -1640,6 +1941,12 @@ class SolitaireGUI:
             if event.key == pygame.K_n:
                 if not self.auto_completing:
                     self.open_new_deal_dialog()
+            elif event.key == pygame.K_l:
+                if (
+                    not self.auto_completing
+                    and self._pending_draw_count is None
+                ):
+                    self.open_saves_modal()
             elif event.key == pygame.K_o:
                 if (
                     not self.auto_completing
@@ -1688,6 +1995,7 @@ class SolitaireGUI:
                 ):
                     self._show_rules_modal = False
                     self._show_settings_modal = False
+                    self._show_saves_modal = False
                     self._theme_menu_page = None
                     self._show_session_modal = not self._show_session_modal
                     self._pressed_ui_btn = None
@@ -1762,6 +2070,11 @@ class SolitaireGUI:
             self._handle_theme_modal_event(event)
             return True
 
+        if self._show_saves_modal:
+            self.hovered = None
+            self._handle_saves_modal_event(event)
+            return True
+
         if self._show_settings_modal:
             self.hovered = None
             self._handle_settings_modal_event(event)
@@ -1794,8 +2107,11 @@ class SolitaireGUI:
                 self.mouse_pos = event.pos
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 self.mouse_pos = event.pos
-                _, reset_btn, close_btn = self._session_dialog_rects()
-                if reset_btn.collidepoint(event.pos):
+                s_box, reset_btn, close_btn = self._session_dialog_rects()
+                saves_btn = self._session_saves_btn_rect(s_box)
+                if saves_btn.collidepoint(event.pos):
+                    self._pressed_ui_btn = "modal_session_saves"
+                elif reset_btn.collidepoint(event.pos):
                     self._pressed_ui_btn = "modal_session_reset"
                 elif close_btn.collidepoint(event.pos):
                     self._pressed_ui_btn = "modal_session_close"
@@ -1803,10 +2119,16 @@ class SolitaireGUI:
                     self._pressed_ui_btn = "top_session"
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 self.mouse_pos = event.pos
-                _, reset_btn, close_btn = self._session_dialog_rects()
+                s_box, reset_btn, close_btn = self._session_dialog_rects()
+                saves_btn = self._session_saves_btn_rect(s_box)
                 pressed = self._pressed_ui_btn
                 self._pressed_ui_btn = None
                 if (
+                    pressed == "modal_session_saves"
+                    and saves_btn.collidepoint(event.pos)
+                ):
+                    self.open_saves_modal()
+                elif (
                     pressed == "modal_session_reset"
                     and reset_btn.collidepoint(event.pos)
                 ):
@@ -2202,7 +2524,7 @@ class SolitaireGUI:
             self._settings_dialog_rects()
         )
         can_save = self.persistence.enabled
-        can_load = self.persistence.exists()
+        can_manage = self.persistence.enabled
 
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             self.mouse_pos = event.pos
@@ -2213,7 +2535,7 @@ class SolitaireGUI:
                         return
             if can_save and save_btn.collidepoint(event.pos):
                 self._pressed_ui_btn = "cfg_action_save"
-            elif can_load and load_btn.collidepoint(event.pos):
+            elif can_manage and load_btn.collidepoint(event.pos):
                 self._pressed_ui_btn = "cfg_action_load"
             elif close_btn.collidepoint(event.pos):
                 self._pressed_ui_btn = "cfg_action_close"
@@ -2239,19 +2561,176 @@ class SolitaireGUI:
                 and can_save
                 and save_btn.collidepoint(event.pos)
             ):
-                if self.save_state():
-                    self._show_toast("Session & settings saved!")
+                self.create_saved_session()
             elif (
                 pressed == "cfg_action_load"
-                and can_load
+                and can_manage
                 and load_btn.collidepoint(event.pos)
             ):
-                self.load_saved_game()
+                self.open_saves_modal()
             elif pressed == "cfg_action_close" and close_btn.collidepoint(
                 event.pos
             ):
                 self._show_settings_modal = False
                 self.save_state()
+
+    def _handle_saves_modal_key(self, event: pygame.event.Event) -> None:
+        """Process keyboard navigation and session-name typing in Saves UI."""
+        if event.key == pygame.K_ESCAPE:
+            self._show_saves_modal = False
+            self._save_name_focused = False
+            return
+        if event.key == pygame.K_F11:
+            self.toggle_fullscreen()
+            return
+        if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self._save_name_focused and self.persistence.enabled:
+                self.create_saved_session(self._save_name_text)
+            else:
+                self._show_saves_modal = False
+            return
+        if event.key == pygame.K_BACKSPACE:
+            self._save_name_focused = True
+            self._save_name_text = self._save_name_text[:-1]
+            return
+        if event.key == pygame.K_DELETE:
+            self._save_name_focused = True
+            self._save_name_text = ""
+            return
+        if not self._save_name_focused and event.key == pygame.K_LEFT:
+            self._saves_page = max(0, self._saves_page - 1)
+            return
+        if not self._save_name_focused and event.key == pygame.K_RIGHT:
+            rects = self._saves_dialog_rects()
+            self._saves_page = min(rects.page_count - 1, self._saves_page + 1)
+            return
+
+        ch = getattr(event, "unicode", "")
+        if (
+            isinstance(ch, str)
+            and len(ch) == 1
+            and ch.isprintable()
+            and len(self._save_name_text) < 24
+        ):
+            if not self._save_name_focused:
+                self._save_name_focused = True
+                self._save_name_text = ch
+            else:
+                self._save_name_text += ch
+
+    def _handle_saves_modal_event(self, event: pygame.event.Event) -> None:
+        """Process mouse clicks and scrolling in Saved Sessions Manager."""
+        if event.type == pygame.MOUSEMOTION:
+            self.mouse_pos = event.pos
+            return
+
+        rects = self._saves_dialog_rects()
+        can_persist = self.persistence.enabled
+
+        if event.type == pygame.MOUSEWHEEL:
+            if event.y < 0 and rects.page + 1 < rects.page_count:
+                self._saves_page = rects.page + 1
+            elif event.y > 0 and rects.page > 0:
+                self._saves_page = rects.page - 1
+            return
+
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            self.mouse_pos = event.pos
+            if rects.name_input.collidepoint(event.pos):
+                self._save_name_focused = True
+                return
+            self._save_name_focused = False
+
+            if can_persist and rects.create_btn.collidepoint(event.pos):
+                self._pressed_ui_btn = "saves_create"
+                return
+            for row_i, slot_idx in enumerate(rects.slot_indices):
+                slot_id = self.saved_sessions[slot_idx].slot_id
+                if rects.load_btns[row_i].collidepoint(event.pos):
+                    self._pressed_ui_btn = f"saves_load_{slot_id}"
+                    return
+                if can_persist and rects.update_btns[row_i].collidepoint(
+                    event.pos
+                ):
+                    self._pressed_ui_btn = f"saves_upd_{slot_id}"
+                    return
+                if rects.delete_btns[row_i].collidepoint(event.pos):
+                    self._pressed_ui_btn = f"saves_del_{slot_id}"
+                    return
+            if rects.back_btn.collidepoint(event.pos):
+                self._pressed_ui_btn = "saves_back"
+            elif (
+                rects.prev_btn is not None
+                and rects.page > 0
+                and rects.prev_btn.collidepoint(event.pos)
+            ):
+                self._pressed_ui_btn = "saves_prev"
+            elif (
+                rects.next_btn is not None
+                and rects.page + 1 < rects.page_count
+                and rects.next_btn.collidepoint(event.pos)
+            ):
+                self._pressed_ui_btn = "saves_next"
+            elif rects.close_btn.collidepoint(event.pos):
+                self._pressed_ui_btn = "saves_close"
+            return
+
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            self.mouse_pos = event.pos
+            pressed = self._pressed_ui_btn
+            self._pressed_ui_btn = None
+            if pressed is None:
+                return
+
+            if (
+                pressed == "saves_create"
+                and can_persist
+                and rects.create_btn.collidepoint(event.pos)
+            ):
+                self.create_saved_session(self._save_name_text)
+                return
+
+            for row_i, slot_idx in enumerate(rects.slot_indices):
+                slot_id = self.saved_sessions[slot_idx].slot_id
+                if pressed == f"saves_load_{slot_id}" and rects.load_btns[
+                    row_i
+                ].collidepoint(event.pos):
+                    self.load_session_slot(slot_id)
+                    return
+                if (
+                    pressed == f"saves_upd_{slot_id}"
+                    and can_persist
+                    and rects.update_btns[row_i].collidepoint(event.pos)
+                ):
+                    self.overwrite_saved_session(slot_id)
+                    return
+                if pressed == f"saves_del_{slot_id}" and rects.delete_btns[
+                    row_i
+                ].collidepoint(event.pos):
+                    self.delete_session_slot(slot_id)
+                    return
+
+            if pressed == "saves_back" and rects.back_btn.collidepoint(
+                event.pos
+            ):
+                self._show_saves_modal = False
+                self._show_settings_modal = True
+            elif (
+                pressed == "saves_prev"
+                and rects.prev_btn is not None
+                and rects.prev_btn.collidepoint(event.pos)
+            ):
+                self._saves_page = max(0, rects.page - 1)
+            elif (
+                pressed == "saves_next"
+                and rects.next_btn is not None
+                and rects.next_btn.collidepoint(event.pos)
+            ):
+                self._saves_page = min(rects.page_count - 1, rects.page + 1)
+            elif pressed == "saves_close" and rects.close_btn.collidepoint(
+                event.pos
+            ):
+                self._show_saves_modal = False
 
     def _apply_setting_choice(
         self,
@@ -2262,8 +2741,8 @@ class SolitaireGUI:
         if key == "draw_count" and isinstance(value, int):
             self.settings.draw_count = value
             self.board.set_draw_count(value)
-            if not self._has_dealt_cards():
-                self.session.current_draw_count = value
+            self.session.current_draw_count = value
+            self._reset_stock_cycle()
         elif key == "deck_order" and isinstance(value, str):
             self.settings.deck_order = value
             self.board.set_deck_order(self.settings.deck_order_enum)
@@ -2666,6 +3145,8 @@ class SolitaireGUI:
             self._draw_new_deal_popup()
         elif self._theme_menu_page is not None:
             self._draw_themes_popup()
+        elif self._show_saves_modal:
+            self._draw_saves_popup()
         elif self._show_settings_modal:
             self._draw_settings_popup()
         elif self._show_rules_modal:
@@ -2691,6 +3172,7 @@ class SolitaireGUI:
             or self._show_session_modal
             or self._show_rules_modal
             or self._show_settings_modal
+            or self._show_saves_modal
             or self._theme_menu_page is not None
         )
         interactive = not self.auto_completing and not modal_open
@@ -2935,6 +3417,7 @@ class SolitaireGUI:
             or self._show_session_modal
             or self._show_rules_modal
             or self._show_settings_modal
+            or self._show_saves_modal
             or self._theme_menu_page is not None
             or self.auto_completing
         ):
@@ -3062,6 +3545,7 @@ class SolitaireGUI:
         hovered: bool = False,
         pressed: bool = False,
         primary: bool = False,
+        danger: bool = False,
         icon: str | None = None,
     ) -> None:
         """Render a styled casino pill button with optional vector icon."""
@@ -3105,6 +3589,15 @@ class SolitaireGUI:
                     bg = (235, 188, 62)
                 border = (255, 236, 165)
                 fg_color = (20, 22, 28)
+            elif danger:
+                if active_press:
+                    bg = (54, 18, 24)
+                elif hovered:
+                    bg = (102, 34, 44)
+                else:
+                    bg = (70, 24, 32)
+                border = (242, 122, 128) if hovered else (168, 76, 84)
+                fg_color = (255, 234, 236)
             else:
                 if active_press:
                     bg = (26, 31, 40)
@@ -3417,6 +3910,17 @@ class SolitaireGUI:
                     ),
                 )
 
+        saves_btn = self._session_saves_btn_rect(box)
+        self._draw_action_button(
+            saves_btn,
+            "Sessions",
+            enabled=self.persistence.enabled,
+            hovered=(
+                self.persistence.enabled
+                and saves_btn.collidepoint(self.mouse_pos)
+            ),
+            pressed=self._pressed_ui_btn == "modal_session_saves",
+        )
         has_stats = (
             self.session.rounds_played > 0 or bool(self.session.history)
         )
@@ -3565,19 +4069,18 @@ class SolitaireGUI:
                 )
 
         can_save = self.persistence.enabled
-        can_load = self.persistence.exists()
         self._draw_action_button(
             save_btn,
-            "Save Game",
+            "Save New",
             enabled=can_save,
             hovered=can_save and save_btn.collidepoint(self.mouse_pos),
             pressed=self._pressed_ui_btn == "cfg_action_save",
         )
         self._draw_action_button(
             load_btn,
-            "Load Game",
-            enabled=can_load,
-            hovered=can_load and load_btn.collidepoint(self.mouse_pos),
+            "Sessions",
+            enabled=can_save,
+            hovered=can_save and load_btn.collidepoint(self.mouse_pos),
             pressed=self._pressed_ui_btn == "cfg_action_load",
         )
         self._draw_action_button(
@@ -3586,6 +4089,214 @@ class SolitaireGUI:
             enabled=True,
             hovered=close_btn.collidepoint(self.mouse_pos),
             pressed=self._pressed_ui_btn == "cfg_action_close",
+            primary=True,
+        )
+
+    def _fit_text(
+        self,
+        font: pygame.font.Font,
+        text: str,
+        max_width: int,
+    ) -> str:
+        """Truncate text with an ellipsis so its pixel width <= max_width."""
+        if max_width <= 0 or font.size(text)[0] <= max_width:
+            return text
+        trimmed = text
+        while len(trimmed) > 1 and font.size(trimmed + "…")[0] > max_width:
+            trimmed = trimmed[:-1]
+        return trimmed + "…"
+
+    def _draw_saves_popup(self) -> None:
+        """Render the multi-slot Saved Sessions Manager (Save/Load/Delete)."""
+        veil = pygame.Surface(
+            (self.win_width, self.win_height), pygame.SRCALPHA
+        )
+        veil.fill((0, 0, 0, 144))
+        self.screen.blit(veil, (0, 0))
+
+        rects = self._saves_dialog_rects()
+        self.chrome.draw_modal_frame(
+            self.screen, rects.box, "SAVED SESSIONS MANAGER", GOLD_SPECULAR
+        )
+
+        can_persist = self.persistence.enabled
+        self.chrome.draw_3d_well(self.screen, rects.name_input, radius=7)
+        inp_border = (
+            GOLD_SPECULAR if self._save_name_focused else (124, 108, 72)
+        )
+        pygame.draw.rect(
+            self.screen, inp_border, rects.name_input, width=1, border_radius=7
+        )
+        lbl_font = self._hud_font or self._banner_sub_font
+        title_font = self._button_font or lbl_font
+        tiny_font = self._hud_label_font or lbl_font
+
+        if lbl_font is not None:
+            cursor = "│" if self._save_name_focused else ""
+            shown = (
+                f"Name: {self._save_name_text}{cursor}"
+                if self._save_name_text or self._save_name_focused
+                else "Click to type session name..."
+            )
+            inp_col = (
+                GOLD_SPECULAR
+                if self._save_name_focused
+                else TEXT_CREAM
+            )
+            fitted_inp = self._fit_text(
+                lbl_font, shown, rects.name_input.width - 24
+            )
+            i_surf = lbl_font.render(fitted_inp, True, inp_col)
+            self.screen.blit(
+                i_surf,
+                (
+                    rects.name_input.left + 12,
+                    rects.name_input.centery - i_surf.get_height() // 2,
+                ),
+            )
+
+        self._draw_action_button(
+            rects.create_btn,
+            "+ Save New",
+            enabled=can_persist,
+            hovered=can_persist and rects.create_btn.collidepoint(
+                self.mouse_pos
+            ),
+            pressed=self._pressed_ui_btn == "saves_create",
+            primary=True,
+        )
+
+        if not self.saved_sessions:
+            empty_box = pygame.Rect(
+                rects.box.left + 24,
+                rects.box.top + 106,
+                rects.box.width - 48,
+                rects.box.bottom - 166,
+            )
+            self.chrome.draw_3d_well(self.screen, empty_box, radius=8)
+            if lbl_font is not None:
+                msg = (
+                    "No saved sessions yet. Type a name above and click "
+                    "'+ Save New'."
+                    if can_persist
+                    else "Disk persistence is disabled in test mode."
+                )
+                e_surf = lbl_font.render(msg, True, TEXT_MIST)
+                self.screen.blit(
+                    e_surf,
+                    (
+                        empty_box.centerx - e_surf.get_width() // 2,
+                        empty_box.centery - e_surf.get_height() // 2,
+                    ),
+                )
+        else:
+            for row_i, slot_idx in enumerate(rects.slot_indices):
+                slot = self.saved_sessions[slot_idx]
+                rr = rects.row_rects[row_i]
+                is_active = slot.slot_id == self.active_slot_id
+                self.chrome.draw_3d_well(self.screen, rr, radius=8)
+                if is_active:
+                    pygame.draw.rect(
+                        self.screen,
+                        GOLD_LIGHT,
+                        rr,
+                        width=1,
+                        border_radius=8,
+                    )
+
+                lod_r = rects.load_btns[row_i]
+                upd_r = rects.update_btns[row_i]
+                del_r = rects.delete_btns[row_i]
+                text_max_w = max(80, lod_r.left - rr.left - 24)
+
+                if title_font is not None and lbl_font is not None:
+                    badge = "  ★ ACTIVE" if is_active else ""
+                    hdr_raw = f"{slot.name}{badge}   •   {slot.saved_at}"
+                    hdr_txt = self._fit_text(title_font, hdr_raw, text_max_w)
+                    hdr_col = GOLD_SPECULAR if is_active else TEXT_CREAM
+                    h_surf = title_font.render(hdr_txt, True, hdr_col)
+                    self.screen.blit(h_surf, (rr.left + 14, rr.top + 8))
+
+                    sub_font = tiny_font or lbl_font
+                    sub_txt = self._fit_text(
+                        sub_font, slot.summary_line, text_max_w
+                    )
+                    s_surf = sub_font.render(sub_txt, True, TEXT_MIST)
+                    self.screen.blit(
+                        s_surf,
+                        (rr.left + 14, rr.bottom - s_surf.get_height() - 8),
+                    )
+
+                sid = slot.slot_id
+                self._draw_action_button(
+                    lod_r,
+                    "Load",
+                    enabled=True,
+                    hovered=lod_r.collidepoint(self.mouse_pos),
+                    pressed=self._pressed_ui_btn == f"saves_load_{sid}",
+                    primary=True,
+                )
+                self._draw_action_button(
+                    upd_r,
+                    "Update",
+                    enabled=can_persist,
+                    hovered=can_persist and upd_r.collidepoint(self.mouse_pos),
+                    pressed=self._pressed_ui_btn == f"saves_upd_{sid}",
+                )
+                self._draw_action_button(
+                    del_r,
+                    "Delete",
+                    enabled=True,
+                    hovered=del_r.collidepoint(self.mouse_pos),
+                    pressed=self._pressed_ui_btn == f"saves_del_{sid}",
+                    danger=True,
+                )
+
+        self._draw_action_button(
+            rects.back_btn,
+            "‹ Settings",
+            enabled=True,
+            hovered=rects.back_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "saves_back",
+        )
+        if rects.prev_btn is not None and rects.next_btn is not None:
+            can_prev = rects.page > 0
+            can_next = rects.page + 1 < rects.page_count
+            self._draw_action_button(
+                rects.prev_btn,
+                "‹ Prev",
+                enabled=can_prev,
+                hovered=can_prev and rects.prev_btn.collidepoint(
+                    self.mouse_pos
+                ),
+                pressed=self._pressed_ui_btn == "saves_prev",
+            )
+            self._draw_action_button(
+                rects.next_btn,
+                "Next ›",
+                enabled=can_next,
+                hovered=can_next and rects.next_btn.collidepoint(
+                    self.mouse_pos
+                ),
+                pressed=self._pressed_ui_btn == "saves_next",
+            )
+            if tiny_font is not None:
+                pg_surf = tiny_font.render(
+                    f"PAGE {rects.page + 1} / {rects.page_count}",
+                    True,
+                    GOLD_SPECULAR,
+                )
+                mid_x = (rects.prev_btn.right + rects.next_btn.left) // 2
+                mid_y = rects.prev_btn.centery - pg_surf.get_height() // 2
+                self.screen.blit(
+                    pg_surf, (mid_x - pg_surf.get_width() // 2, mid_y)
+                )
+        self._draw_action_button(
+            rects.close_btn,
+            "Close",
+            enabled=True,
+            hovered=rects.close_btn.collidepoint(self.mouse_pos),
+            pressed=self._pressed_ui_btn == "saves_close",
             primary=True,
         )
 
