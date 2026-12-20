@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from card import Card, Rank, Suit
-from deck import Deck
+from deck import Deck, DeckOrder
 from rules import (
     can_draw_from_stock,
     can_move_to_foundation,
@@ -55,10 +55,17 @@ class MoveRecord:
 class Board:
     """Logical representation of the Klondike Solitaire table."""
 
-    def __init__(self, draw_count: int = 1) -> None:
+    def __init__(
+        self,
+        draw_count: int = 1,
+        deck_order: DeckOrder = DeckOrder.RANDOM,
+    ) -> None:
         if draw_count not in VALID_DRAW_COUNTS:
             raise ValueError(f"draw_count must be one of {VALID_DRAW_COUNTS}.")
+        if not isinstance(deck_order, DeckOrder):
+            raise ValueError("deck_order must be a DeckOrder enum member.")
         self.draw_count: int = draw_count
+        self.deck_order: DeckOrder = deck_order
         self.recycle_count: int = 0
         self.stock: list[Card] = []
         self.waste: list[Card] = []
@@ -73,6 +80,12 @@ class Board:
             raise ValueError(f"draw_count must be one of {VALID_DRAW_COUNTS}.")
         self.draw_count = draw_count
 
+    def set_deck_order(self, deck_order: DeckOrder) -> None:
+        """Configure the deck ordering mode used for new deals."""
+        if not isinstance(deck_order, DeckOrder):
+            raise ValueError("deck_order must be a DeckOrder enum member.")
+        self.deck_order = deck_order
+
     def reset(self) -> None:
         """Clear all piles, recycle counter, and move history stacks."""
         self.stock.clear()
@@ -85,11 +98,18 @@ class Board:
         self.undo_stack.clear()
         self.redo_stack.clear()
 
-    def deal_new_game(self, seed: int | None = None) -> None:
-        """Initialize a shuffled 52-card deck and deal cards onto the board."""
+    def deal_new_game(
+        self,
+        seed: int | None = None,
+        *,
+        deck_order: DeckOrder | None = None,
+    ) -> int | None:
+        """Initialize a 52-card deck in configured order and deal cards."""
+        if deck_order is not None:
+            self.set_deck_order(deck_order)
         self.reset()
         deck = Deck()
-        deck.shuffle(seed=seed)
+        resolved_seed = deck.prepare(order=self.deck_order, seed=seed)
 
         for row in range(TABLEAU_COLUMNS):
             for col in range(row, TABLEAU_COLUMNS):
@@ -99,6 +119,7 @@ class Board:
 
         self.stock = list(deck.cards)
         deck.cards.clear()
+        return resolved_seed
 
     def _is_valid_column(self, col_index: int) -> bool:
         """Check if a tableau column index is within valid bounds."""
@@ -503,7 +524,10 @@ class Board:
 
     def _clone(self) -> "Board":
         """Create a lightweight logical copy of the board for simulation."""
-        copy_board = Board(draw_count=self.draw_count)
+        copy_board = Board(
+            draw_count=self.draw_count,
+            deck_order=self.deck_order,
+        )
         copy_board.recycle_count = self.recycle_count
         copy_board.stock = [
             Card(c.suit, c.rank, c.face_up) for c in self.stock

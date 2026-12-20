@@ -25,3 +25,7 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Runtime user save data
+solitaire_save.json
+solitaire_save.json.tmp
