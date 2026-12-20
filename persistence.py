@@ -1,11 +1,12 @@
 """Persistent settings, high-score leaderboard, and full session save/load."""
 
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
 from typing import Any
+import uuid
 
 from board import (
     TABLEAU_COLUMNS,
@@ -683,6 +684,135 @@ def restore_active_game(
 
 
 @dataclass
+class SavedSessionSlot:
+    """Named saved session snapshot with stats and optional live board."""
+
+    slot_id: str
+    name: str
+    saved_at: str
+    draw_count: int
+    deck_order: str
+    rounds_played: int
+    rounds_won: int
+    best_score: int
+    current_score: int
+    has_active_board: bool
+    session_data: dict[str, Any]
+    active_game_data: dict[str, Any] | None
+
+    @property
+    def summary_line(self) -> str:
+        """Return a concise one-line status summary for the UI list."""
+        order_lbl = self.deck_order.capitalize()
+        status = "In Progress" if self.has_active_board else "No Active Deal"
+        return (
+            f"Draw {self.draw_count} ({order_lbl})  •  "
+            f"Score: {self.current_score:,}  •  "
+            f"Wins: {self.rounds_won}/{self.rounds_played}  •  {status}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this saved session slot into a JSON dictionary."""
+        return {
+            "slot_id": self.slot_id,
+            "name": self.name,
+            "saved_at": self.saved_at,
+            "draw_count": self.draw_count,
+            "deck_order": self.deck_order,
+            "rounds_played": self.rounds_played,
+            "rounds_won": self.rounds_won,
+            "best_score": self.best_score,
+            "current_score": self.current_score,
+            "has_active_board": self.has_active_board,
+            "session": self.session_data,
+            "active_game": self.active_game_data,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "SavedSessionSlot | None":
+        """Reconstruct a SavedSessionSlot from JSON, or None if invalid."""
+        if not isinstance(raw, dict):
+            return None
+        slot_id = raw.get("slot_id")
+        name = raw.get("name")
+        if not isinstance(slot_id, str) or not slot_id:
+            return None
+        clean_name = (
+            name.strip()[:28]
+            if isinstance(name, str) and name.strip()
+            else "Saved Session"
+        )
+        saved_raw = raw.get("saved_at")
+        saved_at = (
+            saved_raw
+            if isinstance(saved_raw, str) and saved_raw
+            else datetime.now().strftime("%Y-%m-%d %H:%M")
+        )
+        dc_raw = _clamp_int(raw.get("draw_count"), 1, minimum=1)
+        draw_count = dc_raw if dc_raw in VALID_DRAW_COUNTS else 1
+        do_raw = raw.get("deck_order")
+        deck_order = (
+            do_raw
+            if do_raw in VALID_DECK_ORDERS
+            else DeckOrder.RANDOM.value
+        )
+        sess_raw = raw.get("session")
+        session_data = sess_raw if isinstance(sess_raw, dict) else {}
+        game_raw = raw.get("active_game")
+        active_game = game_raw if isinstance(game_raw, dict) else None
+        return cls(
+            slot_id=slot_id,
+            name=clean_name,
+            saved_at=saved_at,
+            draw_count=draw_count,
+            deck_order=deck_order,
+            rounds_played=_clamp_int(raw.get("rounds_played"), 0),
+            rounds_won=_clamp_int(raw.get("rounds_won"), 0),
+            best_score=_clamp_int(raw.get("best_score"), 0),
+            current_score=_clamp_int(raw.get("current_score"), 0),
+            has_active_board=active_game is not None,
+            session_data=session_data,
+            active_game_data=active_game,
+        )
+
+
+def build_session_slot(
+    name: str,
+    board: Board,
+    session: GameSession,
+    seen_stock_ids: set[int],
+    *,
+    slot_id: str | None = None,
+    auto_complete_dismissed: bool = False,
+    initial_snapshot: Board | None = None,
+) -> SavedSessionSlot:
+    """Create a named SavedSessionSlot capturing current session and board."""
+    resolved_id = slot_id if slot_id else uuid.uuid4().hex[:8]
+    clean_name = name.strip()[:28] if name.strip() else "Saved Session"
+    active_payload = serialize_active_game(
+        board,
+        session,
+        seen_stock_ids,
+        auto_complete_dismissed=auto_complete_dismissed,
+        initial_snapshot=initial_snapshot,
+    )
+    return SavedSessionSlot(
+        slot_id=resolved_id,
+        name=clean_name,
+        saved_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        draw_count=board.draw_count,
+        deck_order=board.deck_order.value,
+        rounds_played=session.rounds_played,
+        rounds_won=session.rounds_won,
+        best_score=session.best_score,
+        current_score=session.scorer.display_score,
+        has_active_board=active_payload is not None,
+        session_data=serialize_session(session),
+        active_game_data=active_payload,
+    )
+
+
+@dataclass
 class SavePayload:
     """Top-level parsed snapshot loaded from disk by PersistenceManager."""
 
@@ -690,6 +820,8 @@ class SavePayload:
     high_scores: list[HighScoreEntry]
     session_data: dict[str, Any]
     active_game_data: dict[str, Any] | None
+    saved_sessions: list[SavedSessionSlot] = field(default_factory=list)
+    active_slot_id: str | None = None
 
 
 class PersistenceManager:
@@ -737,11 +869,31 @@ class PersistenceManager:
         game_raw = raw.get("active_game")
         active_game = game_raw if isinstance(game_raw, dict) else None
 
+        slots_raw = raw.get("saved_sessions", [])
+        saved_sessions: list[SavedSessionSlot] = []
+        seen_slot_ids: set[str] = set()
+        if isinstance(slots_raw, list):
+            for item in slots_raw:
+                slot = SavedSessionSlot.from_dict(item)
+                if slot is not None and slot.slot_id not in seen_slot_ids:
+                    seen_slot_ids.add(slot.slot_id)
+                    saved_sessions.append(slot)
+
+        active_id_raw = raw.get("active_slot_id")
+        active_slot_id = (
+            active_id_raw
+            if isinstance(active_id_raw, str)
+            and active_id_raw in seen_slot_ids
+            else None
+        )
+
         return SavePayload(
             settings=settings,
             high_scores=high_scores,
             session_data=session_data,
             active_game_data=active_game,
+            saved_sessions=saved_sessions,
+            active_slot_id=active_slot_id,
         )
 
     def save(
@@ -752,17 +904,22 @@ class PersistenceManager:
         session: GameSession,
         board: Board,
         seen_stock_ids: set[int],
+        saved_sessions: list[SavedSessionSlot] | None = None,
+        active_slot_id: str | None = None,
         auto_complete_dismissed: bool = False,
         initial_snapshot: Board | None = None,
     ) -> bool:
-        """Atomically write settings, high scores, session, and live board."""
+        """Atomically write settings, high scores, slots, and live board."""
         if self.path is None:
             return False
 
+        slots_list = saved_sessions if saved_sessions is not None else []
         payload = {
             "version": SAVE_FORMAT_VERSION,
             "settings": settings.to_dict(),
             "high_scores": [item.to_dict() for item in high_scores],
+            "active_slot_id": active_slot_id,
+            "saved_sessions": [slot.to_dict() for slot in slots_list],
             "session": serialize_session(session),
             "active_game": serialize_active_game(
                 board,
